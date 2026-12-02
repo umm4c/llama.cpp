@@ -2302,12 +2302,23 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
         }
         const auto * node = graph->nodes[i];
         if (node && weight_lease) {
+            const auto reject = [&](const ggml_tensor * tensor, const char * reason) {
+                const auto op = static_cast<unsigned>(node->op);
+                GGML_LOG_ERROR("[graph_compute] op %s node \"%s\", tensor \"%s\": %s\n",
+                    op < GGML_OP_COUNT ? ggml_op_name(node->op) : "unknown", node->name, tensor->name, reason);
+                return false;
+            };
+            const bool resident_available = weights.ready && device == weights.device;
             const auto readonly_op = node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW ||
                 node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE;
-            if (uses_resident_storage(node) && (!weights.ready || !readonly_op || device != weights.device)) return false;
-            for (const auto * input_tensor : node->src) {
+            if (uses_resident_storage(node)) {
+                if (!resident_available) return reject(node, "resident storage is unavailable on this device");
+                if (!readonly_op) return reject(node, "resident output must be read-only");
+            }
+            for (int source = 0; source < GGML_MAX_SRC; ++source) {
+                const auto * input_tensor = node->src[source];
                 if (!uses_resident_storage(input_tensor)) continue;
-                if (!weights.ready || device != weights.device) return false;
+                if (!resident_available) return reject(input_tensor, "resident storage is unavailable on this device");
                 switch (node->op) {
                     case GGML_OP_NONE:
                     case GGML_OP_VIEW:
@@ -2323,8 +2334,12 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
                     case GGML_OP_CONT:
                     case GGML_OP_SCALE:
                         break;
+                    case GGML_OP_DUP:
+                        // DUP reads src[0]. Its output was checked above.
+                        if (source == 0) break;
+                        [[fallthrough]];
                     default:
-                        return false;
+                        return reject(input_tensor, "resident input role is not allowed");
                 }
             }
         }
