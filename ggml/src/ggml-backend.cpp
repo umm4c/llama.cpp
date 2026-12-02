@@ -1771,6 +1771,36 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             struct ggml_tensor * input = split->inputs[input_id];
             struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
 
+            if (input_id + 1 < split->n_inputs && !(input->flags & GGML_TENSOR_FLAG_INPUT) &&
+                input_backend && input_backend != split_backend &&
+                strncmp(ggml_backend_name(input_backend), "RPC", 3) == 0 &&
+                strncmp(ggml_backend_name(split_backend), "CANN", 4) == 0) {
+                using copy_batch = bool (*)(ggml_backend_t, ggml_backend_t, const ggml_tensor * const *,
+                                            ggml_tensor * const *, size_t);
+                auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(input_backend));
+                auto copy = reg ? (copy_batch)ggml_backend_reg_get_proc_address(
+                    reg, "ggml_backend_rpc_copy_batch") : nullptr;
+                if (copy) {
+                    const ggml_tensor * sources[8];
+                    ggml_tensor * targets[8];
+                    size_t count = 0;
+                    for (int j = input_id; j < split->n_inputs && count < 8; ++j) {
+                        auto * tensor = split->inputs[j];
+                        if ((tensor->flags & GGML_TENSOR_FLAG_INPUT) ||
+                            ggml_backend_sched_get_tensor_backend(sched, tensor) != input_backend) {
+                            break;
+                        }
+                        sources[count] = tensor;
+                        targets[count] = tensor_copy(tensor, split_backend_id, sched->cur_copy);
+                        ++count;
+                    }
+                    if (copy(input_backend, split_backend, sources, targets, count)) {
+                        input_id += int(count) - 1;
+                        continue;
+                    }
+                }
+            }
+
             if (input->flags & GGML_TENSOR_FLAG_INPUT) {
                 // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
