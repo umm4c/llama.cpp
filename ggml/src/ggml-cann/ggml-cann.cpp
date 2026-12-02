@@ -942,7 +942,7 @@ static bool ggml_backend_buft_is_cann(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cann_buffer_type_name;
 }
 
-static const ggml_tensor * cann_q8_storage(const ggml_tensor * tensor, size_t & offset) {
+static const ggml_tensor * cann_tensor_storage(const ggml_tensor * tensor, size_t & offset) {
     offset = 0;
     while (tensor->view_src) {
         offset += tensor->view_offs;
@@ -956,7 +956,7 @@ static std::optional<cann_q8_nz_shape> cann_find_q8_nz(const ggml_tensor * tenso
         return std::nullopt;
     }
     size_t offset;
-    const auto * storage = cann_q8_storage(tensor, offset);
+    const auto * storage = cann_tensor_storage(tensor, offset);
     if (!storage->buffer || !ggml_backend_buft_is_cann(storage->buffer->buft)) {
         return std::nullopt;
     }
@@ -968,6 +968,30 @@ static std::optional<cann_q8_nz_shape> cann_find_q8_nz(const ggml_tensor * tenso
 
 bool ggml_cann_q8_is_nz(const ggml_tensor * tensor) {
     return cann_find_q8_nz(tensor).has_value();
+}
+
+bool ggml_cann_f16_nz_eligible(const ggml_tensor * tensor) {
+    static const bool enabled = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
+    // Only use NZ for complete 16x16 tiles. FP32 is not supported by TransMatmulWeight.
+    return enabled && tensor->type == GGML_TYPE_F16 && !tensor->view_src &&
+           ggml_is_contiguous(tensor) && ggml_n_dims(tensor) == 2 &&
+           tensor->ne[0] % 16 == 0 && tensor->ne[1] % 16 == 0 && is_matmul_weight(tensor);
+}
+
+static const ggml_tensor * cann_f16_nz_copy_source(const ggml_tensor * op) {
+    if (!op || (op->op != GGML_OP_DUP && op->op != GGML_OP_CONT)) {
+        return nullptr;
+    }
+    const auto * src = op->src[0];
+    if (!src || src->type != GGML_TYPE_F16) {
+        return nullptr;
+    }
+    size_t offset;
+    const auto * storage = cann_tensor_storage(src, offset);
+    if (storage->buffer && !ggml_backend_buft_is_cann(storage->buffer->buft)) {
+        return nullptr;
+    }
+    return ggml_cann_f16_nz_eligible(storage) ? storage : nullptr;
 }
 
 static bool cann_q8_nz_eligible(const ggml_tensor * tensor) {
@@ -989,7 +1013,7 @@ static void cann_q8_nz_to_nd(ggml_backend_cann_context & ctx, const ggml_tensor 
                             ggml_cann_pool_alloc & allocation) {
     const auto shape = cann_find_q8_nz(tensor).value();
     size_t offset;
-    const auto * storage = cann_q8_storage(tensor, offset);
+    const auto * storage = cann_tensor_storage(tensor, offset);
     const size_t quant_bytes = size_t(shape.k) * shape.n;
     const size_t scale_bytes = quant_bytes / QK8_0 * sizeof(uint16_t);
     const size_t total_bytes = quant_bytes + scale_bytes;
@@ -1463,17 +1487,13 @@ static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
 
     ggml_cann_set_device(ctx->device);
 
-    // Only check env once.
-    static bool weight_to_nz = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
-
     std::unique_lock<std::recursive_mutex> q8_write_lock(ctx->q8_write_mutex, std::defer_lock);
     if (ggml_cann_q8_is_nz(tensor)) {
         q8_write_lock.lock();
     }
 
     bool is_quantized = need_transform(tensor->type);
-    bool is_nz        = !is_quantized && tensor->type != GGML_TYPE_BF16 && weight_to_nz &&
-                 is_matmul_weight((const ggml_tensor *) tensor);
+    bool is_nz        = ggml_cann_f16_nz_eligible(tensor);
 
     // Plain tensor (not quantized, not NZ): direct copy, no tracking needed
     if (!is_quantized && !is_nz) {
@@ -1483,7 +1503,7 @@ static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
 
     if ((tensor->view_src || offset != 0 || size != ggml_nbytes(tensor)) && ggml_cann_q8_is_nz(tensor)) {
         size_t view_offset;
-        const auto * storage = cann_q8_storage(tensor, view_offset);
+        const auto * storage = cann_tensor_storage(tensor, view_offset);
         std::vector<uint8_t> original(ggml_nbytes(storage));
         ggml_backend_cann_buffer_get_tensor(buffer, storage, original.data(), 0, original.size());
         GGML_ASSERT(view_offset + offset + size <= original.size());
@@ -1573,7 +1593,7 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
 
     if (auto shape = cann_find_q8_nz(tensor)) {
         size_t view_offset;
-        const auto * storage = cann_q8_storage(tensor, view_offset);
+        const auto * storage = cann_tensor_storage(tensor, view_offset);
         const size_t count = size_t(shape->k) * shape->n;
         std::vector<uint8_t> packed(ggml_nbytes(storage)), nd(packed.size()), original(packed.size());
         ACL_CHECK(ggml_cann_memcpy(packed.data(), packed.size(), storage->data, packed.size(), ACL_MEMCPY_DEVICE_TO_HOST));
@@ -1590,7 +1610,32 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
         return;
     }
 
-    if (!need_transform(tensor->type)) {
+    size_t view_offset;
+    const auto * storage = cann_tensor_storage(tensor, view_offset);
+    if (ggml_cann_f16_nz_eligible(storage)) {
+        constexpr size_t tile = 16;
+        constexpr size_t element_bytes = sizeof(ggml_fp16_t);
+        const size_t row_bytes = storage->ne[0] * element_bytes;
+        const size_t tile_bytes = tile * element_bytes;
+        const size_t row_tiles = storage->ne[1] / tile;
+        std::vector<uint8_t> packed(ggml_nbytes(storage));
+        ACL_CHECK(ggml_cann_memcpy(packed.data(), packed.size(), storage->data, packed.size(), ACL_MEMCPY_DEVICE_TO_HOST));
+        size_t pos = view_offset + offset;
+        GGML_ASSERT(pos <= packed.size() && size <= packed.size() - pos);
+        auto * result = static_cast<uint8_t *>(data);
+        while (size > 0) {
+            const size_t row = pos / row_bytes;
+            const size_t col_byte = pos % row_bytes;
+            const size_t in_tile = col_byte % tile_bytes;
+            const size_t block = col_byte / tile_bytes * row_tiles + row / tile;
+            const size_t src = (block * tile + row % tile) * tile_bytes + in_tile;
+            const size_t count = std::min(size, tile_bytes - in_tile);
+            memcpy(result, packed.data() + src, count);
+            result += count;
+            pos += count;
+            size -= count;
+        }
+    } else if (!need_transform(tensor->type)) {
         ACL_CHECK(ggml_cann_memcpy(data, size, (char *) tensor->data + offset, size, ACL_MEMCPY_DEVICE_TO_HOST));
     } else {
         if (tensor->view_src || offset != 0 || size != ggml_nbytes(tensor)) {
@@ -1647,7 +1692,8 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
 static bool ggml_backend_cann_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
                                                 const ggml_tensor *   src,
                                                 ggml_tensor *         dst) {
-    if (ggml_cann_q8_is_nz(src) || ggml_cann_q8_is_nz(dst) || cann_q8_nz_eligible(dst)) {
+    if (ggml_cann_q8_is_nz(src) || ggml_cann_q8_is_nz(dst) || cann_q8_nz_eligible(dst) ||
+        ggml_cann_f16_nz_eligible(src) || ggml_cann_f16_nz_eligible(dst)) {
         return false;
     }
     if (ggml_backend_buft_is_cann(src->buffer->buft)) {
@@ -1807,9 +1853,6 @@ static size_t ggml_backend_cann_buffer_type_get_alloc_size(ggml_backend_buffer_t
     size_t  size = ggml_nbytes(tensor);
     int64_t ne0  = tensor->ne[0];
 
-    // Only check env once.
-    static bool weight_to_nz = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
-
     // last line must bigger than 32, because every single op deal at
     // least 32 bytes.
     // TODO: quantized type?
@@ -1820,8 +1863,7 @@ static size_t ggml_backend_cann_buffer_type_get_alloc_size(ggml_backend_buffer_t
         if (ne0 % MATRIX_ROW_PADDING != 0) {
             size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING);
         }
-    } else if (weight_to_nz && tensor->type != GGML_TYPE_BF16
-               && is_matmul_weight((const ggml_tensor *) tensor)) {
+    } else if (ggml_cann_f16_nz_eligible(tensor)) {
         // NZ format weight are not support quantized yet.
         // If ND tensor transform to NZ, size may changed.
         int64_t shape[] = { tensor->ne[1], tensor->ne[0] };
@@ -2038,7 +2080,7 @@ static bool ggml_cann_compute_forward(ggml_backend_cann_context & ctx, struct gg
         }
         auto shape = cann_find_q8_nz(src).value();
         size_t offset;
-        cann_q8_storage(src, offset);
+        cann_tensor_storage(src, offset);
         const bool direct = dst->op == GGML_OP_MUL_MAT && i == 0 &&
                             ggml_is_contiguous(src) && offset == 0 &&
                             src->ne[0] == shape.k && src->ne[1] == shape.n &&
@@ -2418,7 +2460,8 @@ static bool ggml_backend_cann_cpy_tensor_async(ggml_backend_t      backend_src,
                                                ggml_tensor *       dst) {
     GGML_ASSERT(ggml_backend_is_cann(backend_src) || ggml_backend_is_cann(backend_dst));
 
-    if (ggml_cann_q8_is_nz(src) || ggml_cann_q8_is_nz(dst) || cann_q8_nz_eligible(dst)) {
+    if (ggml_cann_q8_is_nz(src) || ggml_cann_q8_is_nz(dst) || cann_q8_nz_eligible(dst) ||
+        ggml_cann_f16_nz_eligible(src) || ggml_cann_f16_nz_eligible(dst)) {
         return false;
     }
 
@@ -2776,6 +2819,15 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
  *         completes successfully, otherwise an appropriate error status.
  */
 static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    // RPC and direct callers can submit graphs without checking supports_op.
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const auto * node = cgraph->nodes[i];
+        if (const auto * storage = cann_f16_nz_copy_source(node)) {
+            GGML_LOG_ERROR("%s: %s node \"%s\" cannot read F16 NZ weight \"%s\"\n",
+                           __func__, ggml_op_name(node->op), node->name, storage->name);
+            return GGML_STATUS_FAILED;
+        }
+    }
     ggml_backend_cann_context * cann_ctx = (ggml_backend_cann_context *) backend->context;
     ggml_cann_set_device(cann_ctx->device);
     g_nz_workspaces[cann_ctx->device].clear();
@@ -2986,6 +3038,9 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
             break;
         case GGML_OP_CONT:
             {
+                if (cann_f16_nz_copy_source(op)) {
+                    return false;
+                }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
@@ -3050,9 +3105,10 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
             }
         case GGML_OP_SUM:
             return ggml_is_contiguous_rows(op->src[0]);
+        case GGML_OP_DUP:
+            return cann_f16_nz_copy_source(op) == nullptr;
         case GGML_OP_L2_NORM:
         case GGML_OP_CROSS_ENTROPY_LOSS:
-        case GGML_OP_DUP:
         case GGML_OP_IM2COL:
         case GGML_OP_CONCAT:
         case GGML_OP_REPEAT:
