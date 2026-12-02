@@ -2351,7 +2351,9 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     const auto compute_start = profile_window ? profile_clock::now() : profile_clock::time_point{};
     ggml_status status = ggml_backend_graph_compute(backends[device], graph);
     profile_append(device, graph, false, status, profile_start, compute_start);
-    GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
+    if (status != GGML_STATUS_SUCCESS) {
+        return false;
+    }
     stored_graphs[device].graph = graph;
     return true;
 }
@@ -2370,8 +2372,7 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
     const auto compute_start = profile_window ? profile_clock::now() : profile_clock::time_point{};
     ggml_status status = ggml_backend_graph_compute(backends[device], graph);
     profile_append(device, graph, true, status, profile_start, compute_start);
-    GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
-    return true;
+    return status == GGML_STATUS_SUCCESS;
 }
 
 bool rpc_server::get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response) {

@@ -978,6 +978,22 @@ bool ggml_cann_f16_nz_eligible(const ggml_tensor * tensor) {
            tensor->ne[0] % 16 == 0 && tensor->ne[1] % 16 == 0 && is_matmul_weight(tensor);
 }
 
+static const ggml_tensor * cann_f16_nz_copy_source(const ggml_tensor * op) {
+    if (!op || (op->op != GGML_OP_DUP && op->op != GGML_OP_CONT)) {
+        return nullptr;
+    }
+    const auto * src = op->src[0];
+    if (!src || src->type != GGML_TYPE_F16) {
+        return nullptr;
+    }
+    size_t offset;
+    const auto * storage = cann_tensor_storage(src, offset);
+    if (storage->buffer && !ggml_backend_buft_is_cann(storage->buffer->buft)) {
+        return nullptr;
+    }
+    return ggml_cann_f16_nz_eligible(storage) ? storage : nullptr;
+}
+
 static bool cann_q8_nz_eligible(const ggml_tensor * tensor) {
 #ifdef ASCEND_310P
     static const bool enabled = parse_bool(get_env_as_lowercase("GGML_CANN_Q8_NZ").value_or("off"));
@@ -2803,6 +2819,15 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
  *         completes successfully, otherwise an appropriate error status.
  */
 static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    // RPC and direct callers can submit graphs without checking supports_op.
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const auto * node = cgraph->nodes[i];
+        if (const auto * storage = cann_f16_nz_copy_source(node)) {
+            GGML_LOG_ERROR("%s: %s node \"%s\" cannot read F16 NZ weight \"%s\"\n",
+                           __func__, ggml_op_name(node->op), node->name, storage->name);
+            return GGML_STATUS_FAILED;
+        }
+    }
     ggml_backend_cann_context * cann_ctx = (ggml_backend_cann_context *) backend->context;
     ggml_cann_set_device(cann_ctx->device);
     g_nz_workspaces[cann_ctx->device].clear();
@@ -3013,6 +3038,9 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
             break;
         case GGML_OP_CONT:
             {
+                if (cann_f16_nz_copy_source(op)) {
+                    return false;
+                }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
@@ -3077,9 +3105,10 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
             }
         case GGML_OP_SUM:
             return ggml_is_contiguous_rows(op->src[0]);
+        case GGML_OP_DUP:
+            return cann_f16_nz_copy_source(op) == nullptr;
         case GGML_OP_L2_NORM:
         case GGML_OP_CROSS_ENTROPY_LOSS:
-        case GGML_OP_DUP:
         case GGML_OP_IM2COL:
         case GGML_OP_CONCAT:
         case GGML_OP_REPEAT:
