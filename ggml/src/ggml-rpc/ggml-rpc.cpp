@@ -1286,32 +1286,26 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
     ggml_backend_rpc_device_context * rpc_dev_ctx = (ggml_backend_rpc_device_context *)rpc_dev->context;
 
     GGML_ASSERT(cgraph->n_nodes > 0);
-    bool reuse = cgraph->uid != 0 && rpc_dev_ctx->last_graph_uid == cgraph->uid;
-    if (rpc_ctx->dispatcher->supports_graph_cache()) {
-        rpc_dev_ctx->last_graph_uid = 0;
-        size_t size = 0;
-        std::shared_ptr<uint8_t> wire(serialize_graph(rpc_ctx->device, cgraph, rpc_ctx->dispatcher, &size),
-                                      std::default_delete<uint8_t[]>());
-        if (size <= graph_cache_max_wire) {
-            rpc_ctx->dispatcher->submit_cached_graph(rpc_ctx->device, cgraph->n_nodes, wire.get(), size);
-        } else {
-            rpc_ctx->dispatcher->profile_submission(rpc_ctx->device, cgraph->n_nodes, false);
-            rpc_ctx->dispatcher->send_async(RPC_CMD_GRAPH_COMPUTE, wire, size);
-        }
-        return GGML_STATUS_SUCCESS;
-    }
-    rpc_ctx->dispatcher->profile_submission(rpc_ctx->device, cgraph->n_nodes, reuse);
-    if (reuse) {
+    if (cgraph->uid != 0 && rpc_dev_ctx->last_graph_uid == cgraph->uid) {
+        rpc_ctx->dispatcher->profile_submission(rpc_ctx->device, cgraph->n_nodes, true);
         auto request = std::make_shared<rpc_msg_graph_recompute_req>();
         request->device = rpc_ctx->device;
         rpc_ctx->dispatcher->send_async(RPC_CMD_GRAPH_RECOMPUTE, request, sizeof(*request));
-    } else {
-        rpc_dev_ctx->last_graph_uid = cgraph->uid;
-        size_t input_size = 0;
-        uint8_t * input = serialize_graph(rpc_ctx->device, cgraph, rpc_ctx->dispatcher, &input_size);
-        std::shared_ptr<uint8_t> input_ptr(input, std::default_delete<uint8_t[]>());
-        rpc_ctx->dispatcher->send_async(RPC_CMD_GRAPH_COMPUTE, input_ptr, input_size);
+        return GGML_STATUS_SUCCESS;
     }
+
+    size_t size = 0;
+    std::shared_ptr<uint8_t> wire(serialize_graph(rpc_ctx->device, cgraph, rpc_ctx->dispatcher, &size),
+                                  std::default_delete<uint8_t[]>());
+    if (rpc_ctx->dispatcher->supports_graph_cache() && size <= graph_cache_max_wire) {
+        // Cache commands restore the server's legacy graph slot after execution.
+        rpc_ctx->dispatcher->submit_cached_graph(rpc_ctx->device, cgraph->n_nodes, wire.get(), size);
+        return GGML_STATUS_SUCCESS;
+    }
+
+    rpc_dev_ctx->last_graph_uid = cgraph->uid;
+    rpc_ctx->dispatcher->profile_submission(rpc_ctx->device, cgraph->n_nodes, false);
+    rpc_ctx->dispatcher->send_async(RPC_CMD_GRAPH_COMPUTE, wire, size);
     return GGML_STATUS_SUCCESS;
 }
 
