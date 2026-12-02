@@ -20,6 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <cctype>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -505,7 +507,7 @@ static void ggml_backend_observer_wait(ggml_backend_t backend, struct ggml_cgrap
 
 enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(backend);
-    if (const char * required = getenv("GGML_REQUIRED_DEVICE")) {
+    if (const char * required = getenv("GGML_REQUIRED_DEVICE"); required && *required) {
         const char * actual = ggml_backend_dev_name(backend->device);
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             if (!ggml_is_view_op(cgraph->nodes[i]->op) && cgraph->nodes[i]->op != GGML_OP_NONE) {
@@ -1132,6 +1134,18 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
     }
 }
 
+static bool ggml_backend_env_flag_enabled(const char * value) {
+    if (!value || !*value || strcmp(value, "0") == 0) {
+        return false;
+    }
+    const std::string_view flag(value);
+    const auto matches = [flag](std::string_view disabled) {
+        return std::equal(flag.begin(), flag.end(), disabled.begin(), disabled.end(),
+                          [](unsigned char ch, char expected) { return std::tolower(ch) == expected; });
+    };
+    return !matches("false") && !matches("off") && !matches("no");
+}
+
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // reset splits
@@ -1369,7 +1383,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     // but assigning any actual compute node to the trailing CPU fallback is an
     // error.  Keep this check independent of GGML_SCHED_DEBUG so it has negligible
     // overhead and does not emit the full graph for every evaluation.
-    if (getenv("GGML_SCHED_STRICT_ACCEL") != nullptr) {
+    if (ggml_backend_env_flag_enabled(getenv("GGML_SCHED_STRICT_ACCEL"))) {
         const int cpu_backend_id = sched->n_backends - 1;
         for (int i = 0; i < graph->n_nodes; ++i) {
             struct ggml_tensor * node = graph->nodes[i];
