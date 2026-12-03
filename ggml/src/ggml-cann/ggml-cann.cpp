@@ -986,16 +986,18 @@ static bool cann_q8_nz_eligible(const ggml_tensor * tensor) {
 
 // Restore ND only for consumers that cannot use the packed matrix directly.
 static void cann_q8_nz_to_nd(ggml_backend_cann_context & ctx, const ggml_tensor * tensor,
-                            ggml_cann_pool_alloc & allocation) {
+                            ggml_cann_pool_alloc & allocation, bool compact_strided) {
     const auto shape = cann_find_q8_nz(tensor).value();
     size_t offset;
     const auto * storage = cann_q8_storage(tensor, offset);
     const size_t quant_bytes = size_t(shape.k) * shape.n;
     const size_t scale_bytes = quant_bytes / QK8_0 * sizeof(uint16_t);
     const size_t total_bytes = quant_bytes + scale_bytes;
-    const bool whole = offset == 0 && ggml_nelements(tensor) == shape.k * shape.n;
+    const size_t blocks = ggml_nelements(tensor) / QK8_0;
+    const size_t block_size = sizeof(block_q8_0);
+    const bool whole = !compact_strided && offset == 0 && ggml_nelements(tensor) == shape.k * shape.n;
     ggml_cann_pool_alloc full(ctx.pool());
-    void * result = allocation.alloc(ctx.pool(), whole ? total_bytes : ggml_nbytes(tensor));
+    void * result = allocation.alloc(ctx.pool(), whole ? total_bytes : blocks * block_size);
     void * output = whole ? result : full.alloc(total_bytes);
 
     int64_t ne[] = { shape.k / 32, shape.n / 16, 16, 32 };
@@ -1012,18 +1014,46 @@ static void cann_q8_nz_to_nd(ggml_backend_cann_context & ctx, const ggml_tensor 
     ACL_CHECK(ggml_cann_memcpy_async((char *) output + quant_bytes, scale_bytes,
                                     (char *) storage->data + quant_bytes, scale_bytes,
                                     ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
-    if (!whole) {
-        GGML_ASSERT(ggml_is_contiguous(tensor) && offset % sizeof(block_q8_0) == 0);
-        const size_t first = offset / sizeof(block_q8_0);
-        const size_t count = ggml_nelements(tensor) / QK8_0;
-        GGML_ASSERT((first + count) * QK8_0 <= quant_bytes);
+    if (whole) {
+        return;
+    }
+
+    GGML_ASSERT(offset % block_size == 0 && offset <= total_bytes);
+    auto copy_blocks = [&](size_t src_offset, size_t dst_block, size_t count) {
+        const size_t src_block = src_offset / block_size;
         auto * slice = (char *) result;
-        ACL_CHECK(ggml_cann_memcpy_async(slice, count * QK8_0,
-                                        (char *) output + first * QK8_0, count * QK8_0,
+        ACL_CHECK(ggml_cann_memcpy_async(slice + dst_block * QK8_0, count * QK8_0,
+                                        (char *) output + src_block * QK8_0, count * QK8_0,
                                         ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
-        ACL_CHECK(ggml_cann_memcpy_async(slice + count * QK8_0, count * sizeof(uint16_t),
-                                        (char *) output + quant_bytes + first * sizeof(uint16_t),
-                                        count * sizeof(uint16_t), ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
+        ACL_CHECK(ggml_cann_memcpy_async(slice + blocks * QK8_0 + dst_block * sizeof(uint16_t), count * sizeof(uint16_t),
+                                        (char *) output + quant_bytes + src_block * sizeof(uint16_t), count * sizeof(uint16_t),
+                                        ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
+    };
+    if (!compact_strided) {
+        GGML_ASSERT(ggml_is_contiguous(tensor) && blocks <= (total_bytes - offset) / block_size);
+        copy_blocks(offset, 0, blocks);
+        return;
+    }
+
+    const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
+    GGML_ASSERT(tensor->nb[0] == block_size && row_bytes <= total_bytes - offset);
+    size_t remaining = total_bytes - offset - row_bytes;
+    for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
+        const size_t last = tensor->ne[dim] - 1;
+        if (last > 0) {
+            GGML_ASSERT(tensor->nb[dim] % block_size == 0 && tensor->nb[dim] <= remaining / last);
+            remaining -= tensor->nb[dim] * last;
+        }
+    }
+    const size_t row_blocks = row_bytes / block_size;
+    size_t dst_block = 0;
+    for (int64_t i3 = 0; i3 < tensor->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < tensor->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < tensor->ne[1]; ++i1) {
+                copy_blocks(offset + i3 * tensor->nb[3] + i2 * tensor->nb[2] + i1 * tensor->nb[1], dst_block, row_blocks);
+                dst_block += row_blocks;
+            }
+        }
     }
 }
 
@@ -2044,8 +2074,15 @@ static bool ggml_cann_compute_forward(ggml_backend_cann_context & ctx, struct gg
                             src->ne[0] == shape.k && src->ne[1] == shape.n &&
                             src->ne[2] == 1 && src->ne[3] == 1 && dst->src[1]->ne[1] != 2;
         if (!direct) {
-            cann_q8_nz_to_nd(ctx, src, nd[i]);
+            const bool compact_strided = dst->op == GGML_OP_GET_ROWS && i == 0 && !ggml_is_contiguous(src);
+            cann_q8_nz_to_nd(ctx, src, nd[i], compact_strided);
             sources[i] = *src;
+            if (compact_strided) {
+                sources[i].nb[1] = ggml_row_size(src->type, src->ne[0]);
+                for (int dim = 2; dim < GGML_MAX_DIMS; ++dim) {
+                    sources[i].nb[dim] = sources[i].nb[dim - 1] * src->ne[dim - 1];
+                }
+            }
             sources[i].data = nd[i].get();
             sources[i].view_src = nullptr;
             sources[i].view_offs = 0;

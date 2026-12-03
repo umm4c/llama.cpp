@@ -2385,6 +2385,50 @@ struct test_get_rows : public test_case {
     }
 };
 
+struct test_get_rows_q8_nz_strided : public test_get_rows {
+    const bool batched;
+
+    explicit test_get_rows_q8_nz_strided(bool batched)
+        : test_get_rows(GGML_TYPE_Q8_0, 512, 2, batched ? 3 : 2, batched ? 2 : 1, batched ? 2 : 1), batched(batched) {}
+
+    std::string vars() override {
+        return std::string("nz_strided=1,batched=") + (batched ? "1" : "0");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * root = ggml_new_tensor_2d(ctx, type, n, 32);
+        ggml_set_name(root, "test.ffn_up.weight");
+        const size_t row = root->nb[1];
+        auto * view = ggml_view_4d(ctx, root, n, m, be1, be2, 2 * row, 5 * row, 11 * row, row);
+        return ggml_get_rows(ctx, view, ggml_new_tensor_3d(ctx, GGML_TYPE_I32, r, be1, be2));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                const std::vector<int32_t> rows{0, 1, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1};
+                ggml_backend_tensor_set(t, rows.data(), 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_Q8_0) {
+                std::vector<float> values(ggml_nelements(t));
+                for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                    const int64_t row = i / n;
+                    const float scale = float(1 << (row % 4)) / 128.0f;
+                    const int64_t quant = i % ggml_blck_size(type) == 0 ? 127 : (i + row) % 31 - 15;
+                    values[i] = quant * scale;
+                }
+                std::vector<uint8_t> data(ggml_nbytes(t));
+                ggml_quantize_chunk(type, values.data(), data.data(), 0, t->ne[1], t->ne[0], nullptr);
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GET_ROWS_BACK
 struct test_get_rows_back : public test_case {
     const ggml_type type;
@@ -8995,6 +9039,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_get_rows(type, 300*256,   5,         4,   1,   2, false));
         test_cases.emplace_back(new test_get_rows(type,     256,   80000, 70000,   2,   1, false));
         test_cases.emplace_back(new test_get_rows(type,     256,   5,         4, 700, 100, false));
+    }
+
+    if (const char * nz = std::getenv("GGML_CANN_Q8_NZ"); nz && strcmp(nz, "1") == 0) {
+        test_cases.emplace_back(new test_get_rows_q8_nz_strided(false));
+        test_cases.emplace_back(new test_get_rows_q8_nz_strided(true));
     }
 
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
