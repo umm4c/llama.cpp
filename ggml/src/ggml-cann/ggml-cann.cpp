@@ -1497,7 +1497,25 @@ static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
         if (is_quantized) {
             void * transform_buffer = malloc(size);
             ggml_backend_cann_transform(tensor, data, transform_buffer);
-            ACL_CHECK(ggml_cann_memcpy(tensor->data, size, transform_buffer, size, ACL_MEMCPY_HOST_TO_DEVICE));
+            if (tensor->type == GGML_TYPE_Q8_0 && tensor->view_src && ggml_is_contiguous(tensor) &&
+                    ggml_is_contiguous(tensor->view_src) && tensor->view_offs % sizeof(block_q8_0) == 0) {
+                const ggml_tensor * storage = tensor->view_src;
+                const size_t storage_size = ggml_nbytes(storage);
+                GGML_ASSERT(tensor->view_offs <= storage_size && size <= storage_size - tensor->view_offs);
+
+                // ND storage keeps the quantized values and scales in separate planes.
+                const size_t first_block = tensor->view_offs / sizeof(block_q8_0);
+                const size_t quant_bytes = ggml_nelements(tensor);
+                const size_t scale_bytes = size - quant_bytes;
+                char * base = (char *) storage->data;
+                ACL_CHECK(ggml_cann_memcpy(base + first_block * QK8_0, quant_bytes, transform_buffer,
+                                          quant_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+                ACL_CHECK(ggml_cann_memcpy(base + ggml_nelements(storage) + first_block * sizeof(uint16_t),
+                                          scale_bytes, (char *) transform_buffer + quant_bytes, scale_bytes,
+                                          ACL_MEMCPY_HOST_TO_DEVICE));
+            } else {
+                ACL_CHECK(ggml_cann_memcpy(tensor->data, size, transform_buffer, size, ACL_MEMCPY_HOST_TO_DEVICE));
+            }
             free(transform_buffer);
             cann_q8_weight_to_nz(ctx, tensor);
         } else {

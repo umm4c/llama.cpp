@@ -11483,6 +11483,46 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
     return n_fail == 0;
 }
 
+static std::string test_q8_view_copy(ggml_backend_t backend, ggml_backend_t backend_cpu) {
+    constexpr int64_t width = 64;
+    constexpr int64_t rows = 4;
+    const auto type = GGML_TYPE_Q8_0;
+    ggml_context_ptr src_ctx(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+    ggml_context_ptr dst_ctx(ggml_init({2 * ggml_tensor_overhead(), nullptr, true}));
+    GGML_ASSERT(src_ctx && dst_ctx);
+
+    auto * src = ggml_new_tensor_1d(src_ctx.get(), type, width);
+    auto * dst = ggml_new_tensor_2d(dst_ctx.get(), type, width, rows);
+    const size_t row_bytes = ggml_row_size(type, width);
+    auto * view = ggml_view_1d(dst_ctx.get(), dst, width, row_bytes);
+
+    ggml_backend_buffer_ptr src_buf(ggml_backend_alloc_ctx_tensors(src_ctx.get(), backend_cpu));
+    ggml_backend_buffer_ptr dst_buf(ggml_backend_alloc_ctx_tensors(dst_ctx.get(), backend));
+    if (!src_buf || !dst_buf) {
+        return "failed to allocate tensors";
+    }
+
+    std::vector<float> input(ggml_nelements(dst));
+    for (int64_t i = 0; i < ggml_nelements(dst); ++i) {
+        input[i] = float((i % 13 - 6) * (1 + i / ggml_blck_size(type)));
+    }
+    std::vector<uint8_t> expected(ggml_nbytes(dst));
+    std::vector<uint8_t> actual(expected.size());
+    ggml_quantize_chunk(type, input.data(), expected.data(), 0, rows, width, nullptr);
+    const uint8_t * src_data = expected.data() + (rows - 1) * row_bytes;
+    ggml_backend_tensor_set(src, src_data, 0, row_bytes);
+    ggml_backend_tensor_set(dst, expected.data(), 0, expected.size());
+    ggml_backend_tensor_get(dst, actual.data(), 0, actual.size());
+    if (actual != expected) {
+        return "destination bytes differ before view copy";
+    }
+
+    memcpy(expected.data() + row_bytes, src_data, row_bytes);
+    ggml_backend_tensor_copy(src, view);
+    ggml_backend_tensor_get(dst, actual.data(), 0, actual.size());
+    return actual == expected ? "" : "destination bytes differ after view copy";
+}
+
 static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mode mode, const char * op_names_filter, const char * params_filter,
                          printer * output_printer, const char * test_file_path, int parallel_workers) {
     auto filter_test_cases = [](std::vector<std::unique_ptr<test_case>> & test_cases, const char * params_filter) {
@@ -11614,6 +11654,23 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
 
             if (workers_started == 0 && !test_cases.empty()) {
                 return false;
+            }
+        }
+
+        const char * copy_params = "type=q8_0,ne=[64,4],row=1";
+        const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+        if (!test_file_path && (strcmp(reg_name, "CANN") == 0 || strcmp(reg_name, "CPU") == 0) &&
+                op_names_filter_selects(op_names_filter, "Q8_VIEW_COPY") &&
+                (!params_filter || std::regex_search(copy_params, std::regex(params_filter)))) {
+            const std::string error = test_q8_view_copy(backend, backend_cpu.get());
+            const bool passed = error.empty();
+            output_printer->print_test_result(test_result(
+                ggml_backend_name(backend), "Q8_VIEW_COPY", copy_params, "test", true, passed, error));
+            tests_run++;
+            if (passed) {
+                n_ok++;
+            } else {
+                failed_tests.push_back(std::string("Q8_VIEW_COPY(") + copy_params + ")");
             }
         }
 
