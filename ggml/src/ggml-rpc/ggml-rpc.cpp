@@ -415,6 +415,8 @@ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, 
 
 // RPC client-side implementation
 
+static constexpr uint8_t rpc_transport_minor = 7;
+
 // Performs HELLO handshake with transport auto-negotiation.
 // Advertises local capabilities via conn_caps; if the server responds with
 // matching capabilities, the socket is upgraded transparently.
@@ -429,6 +431,12 @@ static bool negotiate_hello(const std::shared_ptr<socket_t> & sock, uint8_t & se
 
     if (response.major != RPC_PROTO_MAJOR_VERSION || response.minor > RPC_PROTO_MINOR_VERSION) {
         GGML_LOG_ERROR("RPC server version mismatch: %d.%d.%d\n",
+                       response.major, response.minor, response.patch);
+        return false;
+    }
+    // The 6.5 and 6.6 experimental workers used different transport command IDs.
+    if (response.minor >= 5 && response.minor < rpc_transport_minor) {
+        GGML_LOG_ERROR("RPC server version %d.%d.%d is ambiguous; rebuild the worker with RPC 6.7 or later\n",
                        response.major, response.minor, response.patch);
         return false;
     }
@@ -514,8 +522,8 @@ public:
     bool supports_timing() const { return server_minor >= 3; }
     bool supports_uncached_upload() const { return server_minor >= 2; }
 
-    bool supports_batch_readback() const { return server_minor >= 5 && batch_readback; }
-    bool supports_graph_cache() const { return server_minor >= 5 && cache_graphs; }
+    bool supports_batch_readback() const { return server_minor >= rpc_transport_minor && batch_readback; }
+    bool supports_graph_cache() const { return server_minor >= rpc_transport_minor && cache_graphs; }
     void submit_cached_graph(uint32_t device, uint32_t nodes, const uint8_t * bytes, size_t size);
 
     void start(const std::string & endpoint);
