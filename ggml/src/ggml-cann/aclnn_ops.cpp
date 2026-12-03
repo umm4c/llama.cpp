@@ -2485,7 +2485,7 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
 
     // aclnn
     int64_t              max_elem_size = 65535;
-    int64_t              split_size    = (src0->ne[1] / max_elem_size) + 1;
+    int64_t              split_size    = src0->ne[1] / max_elem_size + (src0->ne[1] % max_elem_size != 0);
     ggml_cann_pool_alloc workspace_allocator(ctx.pool());
     for (int64_t n1 = 0; n1 < src1->ne[3]; n1++) {
         for (int64_t c1 = 0; c1 < src1->ne[2]; c1++) {
@@ -2536,8 +2536,7 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
             // other splits
             for (int64_t split = 1; split < split_size; split++) {
                 weight_ne_offset += weight_elem_size * weight_ne[0] * weight_ne[1];
-                weight_ne[0] =
-                    max_elem_size * (split + 1) > src0->ne[1] ? src0->ne[1] - (max_elem_size * split) : max_elem_size;
+                weight_ne[0] = std::min(max_elem_size, src0->ne[1] - max_elem_size * split);
                 scale_ne_offset += scale_elem_size * scale_ne[0] * scale_ne[1];
                 scale_ne[0] = weight_ne[0];
                 output_ne_offset += output_elem_size * output_ne[0] * output_ne[1];
