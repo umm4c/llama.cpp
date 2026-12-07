@@ -5772,6 +5772,21 @@ struct test_rope : public test_case {
     }
 };
 
+struct test_rope_cache_capacity : public test_rope {
+    test_rope_cache_capacity()
+        : test_rope(GGML_TYPE_F32, {32, 4, 257, 1}, 32, GGML_ROPE_TYPE_NEOX, 512, 1.0f, 0.0f, 1.0f) {}
+
+    std::string vars() override { return "cache_capacity"; }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * narrow = test_rope::build_graph(ctx);
+        ggml_tensor * wide = ggml_reshape_3d(ctx, narrow, ne_a[0] * ne_a[1], 1, ne_a[2]);
+        return ggml_rope(ctx, wide, narrow->src[1], wide->ne[0], mode);
+    }
+};
+
 // SenseNova U1.5 generation uses three independent NEOX RoPE axes.  Keep an
 // exact-shape case here because the generic RoPE matrix does not cover its
 // 5,000,000 temporal base or repeated 2-D position patterns.
@@ -8889,6 +8904,9 @@ static const ggml_type other_types[] = {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
+
+    // Run before other RoPE cases so the coefficient buffers start empty.
+    test_cases.emplace_back(new test_rope_cache_capacity());
 
     // unary ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {

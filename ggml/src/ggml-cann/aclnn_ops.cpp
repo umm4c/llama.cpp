@@ -3009,20 +3009,17 @@ static void aclnn_rope_cache_init(ggml_backend_cann_context & ctx,
     aclnn_mul(ctx, acl_position_tensor.get(), acl_theta_scale_tensor.get(), acl_theta_tensor.get());
 
     // Step5: calculate sin cos.
-    // init sin_repeat && cos_repeat, only to accelerate first layer on each device
-    if (position_length > ctx.current_rope_cache().position_length) {
-        ctx.current_rope_cache().position_length = position_length;
-        if (ctx.current_rope_cache().sin_cache != nullptr) {
-            ACL_CHECK(aclrtFree(ctx.current_rope_cache().sin_cache));
+    // The last shape is a cache key, not the capacity of the coefficient buffers.
+    auto & rope_cache = ctx.current_rope_cache();
+    const size_t sincos_bytes = size_t(theta_length) * 2 * sizeof(float);
+    if (sincos_bytes > rope_cache.sincos_capacity) {
+        if (rope_cache.sin_cache != nullptr) {
+            ACL_CHECK(aclrtFree(rope_cache.sin_cache));
+            ACL_CHECK(aclrtFree(rope_cache.cos_cache));
         }
-        if (ctx.current_rope_cache().cos_cache != nullptr) {
-            ACL_CHECK(aclrtFree(ctx.current_rope_cache().cos_cache));
-        }
-        int64_t repeat_theta_length = theta_scale_length * position_length * 2;
-        ACL_CHECK(
-            aclrtMalloc(&ctx.current_rope_cache().sin_cache, repeat_theta_length * sizeof(float), ACL_MEM_MALLOC_HUGE_FIRST));
-        ACL_CHECK(
-            aclrtMalloc(&ctx.current_rope_cache().cos_cache, repeat_theta_length * sizeof(float), ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMalloc(&rope_cache.sin_cache, sincos_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMalloc(&rope_cache.cos_cache, sincos_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        rope_cache.sincos_capacity = sincos_bytes;
     }
 
     // sin/cos
