@@ -1826,6 +1826,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
             n_outputs = n_outputs_new;
         }
 
+        if (observe_ubatch) {
+            observe_ubatch(ubatch.n_tokens, n_tokens_prev, observe_ubatch_data);
+        }
         ggml_status status;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
