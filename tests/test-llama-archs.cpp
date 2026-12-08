@@ -9,6 +9,7 @@
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
+#include "../src/llama-context.h"
 #include "../src/llama-model-saver.h"
 
 #include <cinttypes>
@@ -65,7 +66,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-o/--out dir] [-v N] [-h/--help]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-o/--out dir] [-v N] [--test-ubatch-observer] [-h/--help]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -389,7 +390,7 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
 
 static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const std::vector<ggml_backend_dev_t> & devs,
-        const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false) {
+        const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false, uint32_t n_ubatch = 64) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -403,7 +404,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     ctx_params.n_threads = 4;
     ctx_params.n_threads_batch = 4;
     if (!encode) {
-        ctx_params.n_ubatch = 64;
+        ctx_params.n_ubatch = n_ubatch;
     }
 
     size_t tmp = seed;
@@ -418,6 +419,33 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         throw std::runtime_error("failed to create llama context");
     }
     return std::make_pair(std::move(model), std::move(lctx));
+}
+
+static void test_ubatch_observer() {
+    auto gguf_ctx = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+    auto model_and_ctx = get_model_and_ctx(gguf_ctx.get(), nullptr, 0, {}, LLAMA_SPLIT_MODE_LAYER, false, 2);
+    llama_context * ctx = model_and_ctx.second.get();
+    std::vector<std::pair<uint32_t, int64_t>> observed;
+    ctx->set_ubatch_observer([](uint32_t tokens, int64_t offset, void * data) {
+        auto * observed = static_cast<std::vector<std::pair<uint32_t, int64_t>> *>(data);
+        observed->emplace_back(tokens, offset);
+    }, &observed);
+
+    llama_batch batch = llama_batch_init(5, 0, 1);
+    for (int i = 0; i < 5; ++i) {
+        common_batch_add(batch, i, i, {0}, true);
+    }
+    GGML_ASSERT(llama_decode(ctx, batch) == 0);
+    const std::vector<std::pair<uint32_t, int64_t>> expected = {{2, 0}, {2, 2}, {1, 4}};
+    GGML_ASSERT(observed == expected);
+
+    ctx->set_ubatch_observer(nullptr, nullptr);
+    for (int i = 0; i < 5; ++i) {
+        batch.pos[i] += 5;
+    }
+    GGML_ASSERT(llama_decode(ctx, batch) == 0);
+    GGML_ASSERT(observed == expected);
+    llama_batch_free(batch);
 }
 
 static std::vector<float> get_logits(
@@ -817,10 +845,14 @@ int main(int argc, char ** argv) {
     llm_arch arch = LLM_ARCH_UNKNOWN;
     size_t seed = rd();
     std::string out;
+    bool test_observer = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--test-ubatch-observer") == 0) {
+            test_observer = true;
+        }
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(argv);
             return 0;
@@ -866,6 +898,10 @@ int main(int argc, char ** argv) {
     printf("%s: using seed %zu\n", __func__, seed);
 
     try {
+        if (test_observer) {
+            test_ubatch_observer();
+            return 0;
+        }
         if (!out.empty()) {
             return save_models(arch, seed, verbosity, out);
         }
