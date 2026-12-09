@@ -966,6 +966,15 @@ static std::optional<cann_q8_nz_shape> cann_find_q8_nz(const ggml_tensor * tenso
     return it == ctx->q8_nz.end() ? std::nullopt : std::optional<cann_q8_nz_shape>(it->second);
 }
 
+static bool cann_q8_nz_enabled() {
+#ifdef ASCEND_310P
+    static const bool enabled = parse_bool(get_env_as_lowercase("GGML_CANN_Q8_NZ").value_or("off"));
+    return enabled;
+#else
+    return false;
+#endif
+}
+
 bool ggml_cann_q8_is_nz(const ggml_tensor * tensor) {
     return cann_find_q8_nz(tensor).has_value();
 }
@@ -995,31 +1004,82 @@ static const ggml_tensor * cann_f16_nz_copy_source(const ggml_tensor * op) {
 }
 
 static bool cann_q8_nz_eligible(const ggml_tensor * tensor) {
-#ifdef ASCEND_310P
-    static const bool enabled = parse_bool(get_env_as_lowercase("GGML_CANN_Q8_NZ").value_or("off"));
-    return enabled && tensor->type == GGML_TYPE_Q8_0 && !tensor->view_src &&
+    return cann_q8_nz_enabled() && tensor->type == GGML_TYPE_Q8_0 && !tensor->view_src &&
            ggml_is_contiguous(tensor) && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
            tensor->ne[0] > 0 && tensor->ne[1] > 0 && tensor->ne[0] % 512 == 0 &&
            tensor->ne[1] % 32 == 0 && tensor->ne[1] < 65535 &&
            is_matmul_weight(tensor);
-#else
-    GGML_UNUSED(tensor);
-    return false;
-#endif
+}
+
+static bool cann_q8_rows_fit(const ggml_tensor * tensor, size_t offset, size_t storage_bytes) {
+    constexpr size_t block_size = sizeof(block_q8_0);
+    if (ggml_is_empty(tensor) || tensor->ne[0] % QK8_0 != 0 ||
+        tensor->nb[0] != block_size || offset % block_size != 0 || offset > storage_bytes) {
+        return false;
+    }
+
+    const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
+    if (row_bytes > storage_bytes - offset) {
+        return false;
+    }
+    size_t remaining = storage_bytes - offset - row_bytes;
+    for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
+        const size_t last = tensor->ne[dim] - 1;
+        const size_t stride = tensor->nb[dim];
+        if (last > 0) {
+            if (stride % block_size != 0 || stride > remaining / last) {
+                return false;
+            }
+            remaining -= stride * last;
+        }
+    }
+    return true;
+}
+
+static bool cann_q8_get_rows_supported(const ggml_tensor * op) {
+    if (ggml_is_empty(op)) {
+        return true;
+    }
+
+    const auto * src = op->src[0];
+    const auto * indices = op->src[1];
+    // GatherV2 reads each slice of indices as a contiguous vector.
+    if (indices->ne[0] > 1 && indices->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+
+    size_t offset;
+    const auto * storage = cann_tensor_storage(src, offset);
+    if (storage->type != GGML_TYPE_Q8_0 || !ggml_is_contiguous(storage) ||
+        !cann_q8_rows_fit(src, offset, ggml_nbytes(storage))) {
+        return false;
+    }
+
+    // ND reads use the operand size to locate the scale plane.
+    if (offset == 0 && ggml_is_contiguous(src) && ggml_nelements(src) == ggml_nelements(storage)) {
+        return true;
+    }
+
+    // Predict NZ before allocation. Once allocated, only the upload metadata confirms NZ.
+    return storage->buffer ? ggml_cann_q8_is_nz(src)
+                           : storage->op == GGML_OP_NONE && cann_q8_nz_eligible(storage);
 }
 
 // Restore ND only for consumers that cannot use the packed matrix directly.
 static void cann_q8_nz_to_nd(ggml_backend_cann_context & ctx, const ggml_tensor * tensor,
-                            ggml_cann_pool_alloc & allocation) {
+                            ggml_cann_pool_alloc & allocation, bool compact_strided) {
     const auto shape = cann_find_q8_nz(tensor).value();
     size_t offset;
     const auto * storage = cann_tensor_storage(tensor, offset);
     const size_t quant_bytes = size_t(shape.k) * shape.n;
     const size_t scale_bytes = quant_bytes / QK8_0 * sizeof(uint16_t);
     const size_t total_bytes = quant_bytes + scale_bytes;
-    const bool whole = offset == 0 && ggml_nelements(tensor) == shape.k * shape.n;
+    GGML_ASSERT(!compact_strided || cann_q8_rows_fit(tensor, offset, total_bytes));
+    const size_t blocks = ggml_nelements(tensor) / QK8_0;
+    const size_t block_size = sizeof(block_q8_0);
+    const bool whole = !compact_strided && offset == 0 && ggml_nelements(tensor) == shape.k * shape.n;
     ggml_cann_pool_alloc full(ctx.pool());
-    void * result = allocation.alloc(ctx.pool(), whole ? total_bytes : ggml_nbytes(tensor));
+    void * result = allocation.alloc(ctx.pool(), whole ? total_bytes : blocks * block_size);
     void * output = whole ? result : full.alloc(total_bytes);
 
     int64_t ne[] = { shape.k / 32, shape.n / 16, 16, 32 };
@@ -1036,18 +1096,36 @@ static void cann_q8_nz_to_nd(ggml_backend_cann_context & ctx, const ggml_tensor 
     ACL_CHECK(ggml_cann_memcpy_async((char *) output + quant_bytes, scale_bytes,
                                     (char *) storage->data + quant_bytes, scale_bytes,
                                     ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
-    if (!whole) {
-        GGML_ASSERT(ggml_is_contiguous(tensor) && offset % sizeof(block_q8_0) == 0);
-        const size_t first = offset / sizeof(block_q8_0);
-        const size_t count = ggml_nelements(tensor) / QK8_0;
-        GGML_ASSERT((first + count) * QK8_0 <= quant_bytes);
+    if (whole) {
+        return;
+    }
+
+    GGML_ASSERT(offset % block_size == 0 && offset <= total_bytes);
+    auto copy_blocks = [&](size_t src_offset, size_t dst_block, size_t count) {
+        const size_t src_block = src_offset / block_size;
         auto * slice = (char *) result;
-        ACL_CHECK(ggml_cann_memcpy_async(slice, count * QK8_0,
-                                        (char *) output + first * QK8_0, count * QK8_0,
+        ACL_CHECK(ggml_cann_memcpy_async(slice + dst_block * QK8_0, count * QK8_0,
+                                        (char *) output + src_block * QK8_0, count * QK8_0,
                                         ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
-        ACL_CHECK(ggml_cann_memcpy_async(slice + count * QK8_0, count * sizeof(uint16_t),
-                                        (char *) output + quant_bytes + first * sizeof(uint16_t),
-                                        count * sizeof(uint16_t), ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
+        ACL_CHECK(ggml_cann_memcpy_async(slice + blocks * QK8_0 + dst_block * sizeof(uint16_t), count * sizeof(uint16_t),
+                                        (char *) output + quant_bytes + src_block * sizeof(uint16_t), count * sizeof(uint16_t),
+                                        ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
+    };
+    if (!compact_strided) {
+        GGML_ASSERT(ggml_is_contiguous(tensor) && blocks <= (total_bytes - offset) / block_size);
+        copy_blocks(offset, 0, blocks);
+        return;
+    }
+
+    const size_t row_blocks = tensor->ne[0] / QK8_0;
+    size_t dst_block = 0;
+    for (int64_t i3 = 0; i3 < tensor->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < tensor->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < tensor->ne[1]; ++i1) {
+                copy_blocks(offset + i3 * tensor->nb[3] + i2 * tensor->nb[2] + i1 * tensor->nb[1], dst_block, row_blocks);
+                dst_block += row_blocks;
+            }
+        }
     }
 }
 
@@ -2086,8 +2164,15 @@ static bool ggml_cann_compute_forward(ggml_backend_cann_context & ctx, struct gg
                             src->ne[0] == shape.k && src->ne[1] == shape.n &&
                             src->ne[2] == 1 && src->ne[3] == 1 && dst->src[1]->ne[1] != 2;
         if (!direct) {
-            cann_q8_nz_to_nd(ctx, src, nd[i]);
+            const bool compact_strided = dst->op == GGML_OP_GET_ROWS && i == 0 && !ggml_is_contiguous(src);
+            cann_q8_nz_to_nd(ctx, src, nd[i], compact_strided);
             sources[i] = *src;
+            if (compact_strided) {
+                sources[i].nb[1] = ggml_row_size(src->type, src->ne[0]);
+                for (int dim = 2; dim < GGML_MAX_DIMS; ++dim) {
+                    sources[i].nb[dim] = sources[i].nb[dim - 1] * src->ne[dim - 1];
+                }
+            }
             sources[i].data = nd[i].get();
             sources[i].view_src = nullptr;
             sources[i].view_offs = 0;
@@ -2829,6 +2914,15 @@ static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, 
         }
     }
     ggml_backend_cann_context * cann_ctx = (ggml_backend_cann_context *) backend->context;
+    // Direct callers can submit graphs without querying supports_op.
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const auto * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_GET_ROWS && node->src[0]->type == GGML_TYPE_Q8_0 &&
+            (node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_is_empty(node) && !cann_q8_get_rows_supported(node)) {
+            GGML_LOG_ERROR("%s: unsupported Q8_0 GET_ROWS layout for %s\n", __func__, node->name);
+            return GGML_STATUS_FAILED;
+        }
+    }
     ggml_cann_set_device(cann_ctx->device);
     g_nz_workspaces[cann_ctx->device].clear();
 
@@ -2996,8 +3090,9 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
 #ifndef ASCEND_310P
                     case GGML_TYPE_BF16:
 #endif
-                    case GGML_TYPE_Q8_0:
                         return true;
+                    case GGML_TYPE_Q8_0:
+                        return cann_q8_get_rows_supported(op);
                     default:
                         return false;
                 }
@@ -3494,6 +3589,9 @@ static ggml_backend_dev_t ggml_backend_cann_reg_get_device(ggml_backend_reg_t re
 
 static void * ggml_backend_cann_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (std::strcmp(name, "ggml_backend_cann_q8_is_nz") == 0 && cann_q8_nz_enabled()) {
+        return (void *) ggml_cann_q8_is_nz;
+    }
     if (std::strcmp(name, "ggml_backend_cann_get_transfer_stats_v1") == 0) return (void *) get_transfer_stats_v1;
     if (std::strcmp(name, "ggml_backend_timing_begin_v1") == 0) return (void *) cann_timing_begin;
     if (std::strcmp(name, "ggml_backend_timing_finish_v1") == 0) return (void *) cann_timing_finish;
