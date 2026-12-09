@@ -19,6 +19,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "../ggml/src/ggml-backend-impl.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2393,22 +2394,23 @@ struct test_get_rows : public test_case {
 using q8_nz_query_t = bool (*)(const ggml_tensor *);
 
 struct test_get_rows_q8_nz_strided : public test_get_rows {
-    const bool batched;
+    const int row_step;
     const q8_nz_query_t is_nz;
 
-    test_get_rows_q8_nz_strided(bool batched, q8_nz_query_t is_nz)
-        : test_get_rows(GGML_TYPE_Q8_0, 512, 2, batched ? 3 : 2, batched ? 2 : 1, batched ? 2 : 1),
-          batched(batched), is_nz(is_nz) {}
+    test_get_rows_q8_nz_strided(int cols, int rows, int row_step, bool batched, q8_nz_query_t is_nz)
+        : test_get_rows(GGML_TYPE_Q8_0, cols, rows, 3, batched ? 2 : 1, batched ? 2 : 1),
+          row_step(row_step), is_nz(is_nz) {}
 
     std::string vars() override {
-        return std::string("nz_strided=1,batched=") + (batched ? "1" : "0");
+        return "nz_strided=1," + VARS_TO_STR5(n, m, row_step, be1, be2);
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        auto * root = ggml_new_tensor_2d(ctx, type, n, 32);
+        auto * root = ggml_new_tensor_2d(ctx, type, n, be1 > 1 ? 64 : 128);
         ggml_set_name(root, "test.ffn_up.weight");
         const size_t row = root->nb[1];
-        auto * view = ggml_view_4d(ctx, root, n, m, be1, be2, 2 * row, 5 * row, 11 * row, row);
+        const size_t batch_stride = (m * row_step + 1) * row;
+        auto * view = ggml_view_4d(ctx, root, n, m, be1, be2, row_step * row, batch_stride, be1 * batch_stride + row, row);
         return ggml_get_rows(ctx, view, ggml_new_tensor_3d(ctx, GGML_TYPE_I32, r, be1, be2));
     }
 
@@ -2418,7 +2420,12 @@ struct test_get_rows_q8_nz_strided : public test_get_rows {
                 continue;
             }
             if (t->type == GGML_TYPE_I32) {
-                const std::vector<int32_t> rows{0, 1, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1};
+                std::vector<int32_t> rows(ggml_nelements(t));
+                for (size_t i = 0; i < rows.size(); i += r) {
+                    rows[i] = m - 1;
+                    rows[i + 1] = i / r % m;
+                    rows[i + 2] = 0;
+                }
                 ggml_backend_tensor_set(t, rows.data(), 0, ggml_nbytes(t));
             } else if (t->type == GGML_TYPE_Q8_0) {
                 std::vector<float> values(ggml_nelements(t));
@@ -2519,6 +2526,68 @@ struct test_get_rows_q8_nd_strided : public test_case {
         const bool ok = !(is_nz && is_nz(root)) && !before && !after;
         test_result result(ggml_backend_name(backend), current_op_name, vars(), "test", true, ok,
                            ok ? "" : "expected an ND root and rejection both before allocation and after upload");
+        print_test_result_locked(output_printer, result);
+        return ok ? test_status_t::OK : test_status_t::FAIL;
+    }
+};
+
+struct test_q8_zero_byte_io : public test_case {
+    const q8_nz_query_t is_nz;
+    const bool nz;
+
+    test_q8_zero_byte_io(q8_nz_query_t is_nz, bool nz) : is_nz(is_nz), nz(nz) {}
+
+    std::string op_desc(ggml_tensor *) override {
+        return "Q8_ZERO_BYTE_IO";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR1(nz);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * root = ::ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 512, 32);
+        ggml_set_name(root, nz ? "test.ffn_up.weight" : "test.token_embd.weight");
+        return root;
+    }
+
+    test_status_t eval(ggml_backend_t backend, ggml_backend_t, const char * op_names_filter,
+                       printer * output_printer) override {
+        ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 3, nullptr, true }));
+        GGML_ASSERT(ctx);
+        auto * root = build_graph(ctx.get());
+        current_op_name = op_desc(root);
+        if (!matches_filter(root, op_names_filter)) {
+            return test_status_t::SKIPPED;
+        }
+        auto * first = ggml_view_1d(ctx.get(), root, root->ne[0], 0);
+        auto * later = ggml_view_1d(ctx.get(), root, root->ne[0], root->nb[1]);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+        if (!buf) {
+            return test_status_t::FAIL;
+        }
+
+        const std::vector<uint8_t> expected(ggml_nbytes(root), 0x35);
+        ggml_backend_tensor_set(root, expected.data(), 0, expected.size());
+        bool ok = true;
+        for (auto * t : {root, first, later}) {
+            uint8_t byte = 0xa5;
+            ggml_backend_tensor_get(t, &byte, 0, 0);
+            ggml_backend_tensor_set(t, &byte, 0, 0);
+            ggml_backend_tensor_memset(t, byte, 0, 0);
+
+            // The public functions return before calling the buffer for zero-byte requests.
+            buf->iface.get_tensor(buf.get(), t, &byte, 0, 0);
+            buf->iface.set_tensor(buf.get(), t, &byte, 0, 0);
+            buf->iface.memset_tensor(buf.get(), t, byte, 0, 0);
+            ok &= byte == 0xa5 && (is_nz && is_nz(t)) == nz;
+        }
+
+        std::vector<uint8_t> actual(expected.size());
+        ggml_backend_tensor_get(root, actual.data(), 0, actual.size());
+        ok &= actual == expected;
+        test_result result(ggml_backend_name(backend), current_op_name, vars(), "test", true, ok,
+                           ok ? "" : "zero-byte I/O changed data or the Q8 layout");
         print_test_result_locked(output_printer, result);
         return ok ? test_status_t::OK : test_status_t::FAIL;
     }
@@ -9159,10 +9228,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval(ggml_backend
         if (strcmp(ggml_backend_reg_name(reg), "CANN") == 0) {
             auto is_nz = (q8_nz_query_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cann_q8_is_nz");
             if (is_nz) {
-                test_cases.emplace_back(new test_get_rows_q8_nz_strided(false, is_nz));
-                test_cases.emplace_back(new test_get_rows_q8_nz_strided(true, is_nz));
+                test_cases.emplace_back(new test_get_rows_q8_nz_strided(1024, 48, 2, false, is_nz));
+                test_cases.emplace_back(new test_get_rows_q8_nz_strided(512, 5, 2, true, is_nz));
+                test_cases.emplace_back(new test_get_rows_q8_nz_strided(512, 5, 1, true, is_nz));
+                test_cases.emplace_back(new test_get_rows_q8_nz_strided(512, 5, 0, true, is_nz));
+                test_cases.emplace_back(new test_get_rows_q8_nz_strided(512, 1, 0, true, is_nz));
+                test_cases.emplace_back(new test_q8_zero_byte_io(is_nz, true));
             }
             test_cases.emplace_back(new test_get_rows_q8_nd_strided(is_nz));
+            test_cases.emplace_back(new test_q8_zero_byte_io(is_nz, false));
         }
     }
 
