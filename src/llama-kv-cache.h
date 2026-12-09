@@ -162,9 +162,15 @@ public:
 
     ggml_type type_k() const;
     ggml_type type_v() const;
+    bool is_v_transposed() const { return v_trans; }
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_backend_dev_t get_layer_owner(int32_t il) const;
+    ggml_backend_dev_t get_layer_home(int32_t il) const;
+    uint64_t get_owner_generation() const { return owner_generation; }
+    bool supports_ubatch_rollback() const;
+    bool has_layer_residency() const { return residency_ctx != nullptr; }
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -249,20 +255,44 @@ public:
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
 private:
+    friend struct llama_context;
+    friend class llama_kv_cache_context;
+
     const llama_model & model;
     const llama_hparams & hparams;
 
-    struct kv_layer {
-        // layer index in the model
-        // note: can be different from the layer index in the KV cache
-        uint32_t il;
-
+    struct kv_storage {
         ggml_tensor * k;
         ggml_tensor * v;
 
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
     };
+
+    struct kv_replica {
+        ggml_backend_dev_t device;
+        kv_storage storage;
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buffer;
+        // A bit is relevant only while the corresponding cell is occupied.
+        std::vector<bool> stale;
+    };
+
+    struct kv_layer : kv_storage { // inherited roots and stream views are authoritative
+        uint32_t il;
+        ggml_backend_dev_t owner;
+        ggml_backend_dev_t home;
+        std::vector<kv_replica> replicas;
+    };
+
+    llama_context * residency_ctx = nullptr;
+    uint64_t owner_generation = 0;
+
+    bool set_layer_owner(llama_context & ctx, int32_t il, ggml_backend_dev_t device, size_t & bytes_copied);
+    void mark_written(const slot_info & slots);
+    void mark_stream_written(uint32_t stream);
+    void apply_stream_copies(const stream_copy_info & copies);
+    void zero_rows(const slot_info & slots);
 
     bool v_trans = true;  // the value tensor is transposed
 
@@ -395,6 +425,8 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    bool begin_ubatch();
+    void finish_ubatch(bool success, bool writes_possible);
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -447,6 +479,7 @@ private:
     bool do_shift = false;
 
     stream_copy_info sc_info;
+    std::vector<uint32_t> ubatch_heads;
 
     //
     // batch processing context

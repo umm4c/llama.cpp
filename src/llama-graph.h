@@ -811,6 +811,8 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    uint64_t kv_owner_generation = 0;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -873,6 +875,7 @@ struct llm_graph_params {
         }
 
         return
+            kv_owner_generation             == other.kv_owner_generation             &&
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&

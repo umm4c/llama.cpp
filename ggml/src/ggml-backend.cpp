@@ -1730,8 +1730,8 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             ggml_backend_synchronize(sched->backends[i]);
         }
 
-        ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
-        if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+        if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids) ||
+            !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
         }
@@ -1950,7 +1950,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_synchronize(split_backend);
 
                 if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
-                    break;
+                    return GGML_STATUS_ABORTED;
                 }
 
                 j0 = j1;
@@ -2119,6 +2119,22 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     if (sched->callback_placement && !sched->callback_placement(sched, graph, false, sched->callback_placement_user_data)) {
         return false;
+    }
+
+    // An in-place operation must run on a backend that can write its actual destination.
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        auto * node = graph->nodes[i];
+        auto * dst = node->view_src;
+        if (!dst || !dst->buffer || ggml_is_view_op(node->op)) {
+            continue;
+        }
+        const int chosen = tensor_backend_id(node);
+        if ((chosen >= 0 && (!ggml_backend_supports_buft(sched->backends[chosen], dst->buffer->buft) ||
+                            !ggml_backend_supports_op(sched->backends[chosen], node))) ||
+            (chosen < 0 && ggml_backend_sched_backend_from_buffer(sched, dst, node) < 0)) {
+            GGML_LOG_ERROR("%s: invalid placement for in-place tensor '%s'\n", __func__, node->name);
+            return false;
+        }
     }
 
     sched->cur_copy = sched->next_copy;
