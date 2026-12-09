@@ -5772,6 +5772,21 @@ struct test_rope : public test_case {
     }
 };
 
+struct test_rope_cache_capacity : public test_rope {
+    test_rope_cache_capacity()
+        : test_rope(GGML_TYPE_F32, {32, 4, 257, 1}, 32, GGML_ROPE_TYPE_NEOX, 512, 1.0f, 0.0f, 1.0f) {}
+
+    std::string vars() override { return "cache_capacity"; }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * narrow = test_rope::build_graph(ctx);
+        ggml_tensor * wide = ggml_reshape_3d(ctx, narrow, ne_a[0] * ne_a[1], 1, ne_a[2]);
+        return ggml_rope(ctx, wide, narrow->src[1], wide->ne[0], mode);
+    }
+};
+
 // SenseNova U1.5 generation uses three independent NEOX RoPE axes.  Keep an
 // exact-shape case here because the generic RoPE matrix does not cover its
 // 5,000,000 temporal base or repeated 2-D position patterns.
@@ -8890,6 +8905,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
 
+    // Run before other RoPE cases so the coefficient buffers start empty.
+    test_cases.emplace_back(new test_rope_cache_capacity());
+
     // unary ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (int v : {0, 1}) {
@@ -9961,6 +9979,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 6, 4096, 5120, {1, 1}, {1, 1}));
+
+    // Exact multiple of the CANN quantized MatMul split limit.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 65535, 1, 512, {1, 1}, {1, 1}));
 
     // K not a multiple of 32
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 64, 32,  65, {1, 1}, {1, 1}));
@@ -11483,48 +11504,232 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
     return n_fail == 0;
 }
 
-static std::string test_q8_view_copy(ggml_backend_t backend, ggml_backend_t backend_cpu) {
+static std::vector<uint8_t> q8_test_bytes(const ggml_tensor * tensor, int seed) {
+    std::vector<float> input(ggml_nelements(tensor));
+    for (int64_t i = 0; i < ggml_nelements(tensor); ++i) {
+        input[i] = float(((i + seed) % 13 - 6) * (1 + i / ggml_blck_size(GGML_TYPE_Q8_0)));
+    }
+    std::vector<uint8_t> bytes(ggml_nbytes(tensor));
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, input.data(), bytes.data(), 0,
+                        ggml_nrows(tensor), tensor->ne[0], nullptr);
+    return bytes;
+}
+
+static bool q8_test_matches(const ggml_tensor * tensor, const std::vector<uint8_t> & expected) {
+    std::vector<uint8_t> actual(expected.size());
+    ggml_backend_tensor_get(tensor, actual.data(), 0, actual.size());
+    return actual == expected;
+}
+
+enum class q8_copy_route { CPU_TO_BACKEND, BACKEND_SYNC, BACKEND_ASYNC };
+
+static std::string test_q8_view_copy(ggml_backend_t backend, ggml_backend_t cpu, q8_copy_route route) {
     constexpr int64_t width = 64;
     constexpr int64_t rows = 4;
     const auto type = GGML_TYPE_Q8_0;
-    ggml_context_ptr src_ctx(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+    const size_t row_bytes = ggml_row_size(type, width);
+    ggml_context_ptr src_ctx(ggml_init({2 * ggml_tensor_overhead(), nullptr, true}));
     ggml_context_ptr dst_ctx(ggml_init({2 * ggml_tensor_overhead(), nullptr, true}));
     GGML_ASSERT(src_ctx && dst_ctx);
 
-    auto * src = ggml_new_tensor_1d(src_ctx.get(), type, width);
+    const bool async = route == q8_copy_route::BACKEND_ASYNC;
+    auto * src_root = ggml_new_tensor_2d(src_ctx.get(), type, width, async ? rows : 1);
+    auto * src = async ? ggml_view_1d(src_ctx.get(), src_root, width, 2 * row_bytes) : src_root;
     auto * dst = ggml_new_tensor_2d(dst_ctx.get(), type, width, rows);
-    const size_t row_bytes = ggml_row_size(type, width);
     auto * view = ggml_view_1d(dst_ctx.get(), dst, width, row_bytes);
-
-    ggml_backend_buffer_ptr src_buf(ggml_backend_alloc_ctx_tensors(src_ctx.get(), backend_cpu));
+    auto * src_backend = route == q8_copy_route::CPU_TO_BACKEND ? cpu : backend;
+    ggml_backend_buffer_ptr src_buf(ggml_backend_alloc_ctx_tensors(src_ctx.get(), src_backend));
     ggml_backend_buffer_ptr dst_buf(ggml_backend_alloc_ctx_tensors(dst_ctx.get(), backend));
     if (!src_buf || !dst_buf) {
         return "failed to allocate tensors";
     }
 
-    std::vector<float> input(ggml_nelements(dst));
-    for (int64_t i = 0; i < ggml_nelements(dst); ++i) {
-        input[i] = float((i % 13 - 6) * (1 + i / ggml_blck_size(type)));
-    }
-    std::vector<uint8_t> expected(ggml_nbytes(dst));
-    std::vector<uint8_t> actual(expected.size());
-    ggml_quantize_chunk(type, input.data(), expected.data(), 0, rows, width, nullptr);
-    const uint8_t * src_data = expected.data() + (rows - 1) * row_bytes;
-    ggml_backend_tensor_set(src, src_data, 0, row_bytes);
+    const auto src_data = q8_test_bytes(src_root, 7);
+    auto expected = q8_test_bytes(dst, 0);
+    ggml_backend_tensor_set(src_root, src_data.data(), 0, src_data.size());
     ggml_backend_tensor_set(dst, expected.data(), 0, expected.size());
-    ggml_backend_tensor_get(dst, actual.data(), 0, actual.size());
-    if (actual != expected) {
-        return "destination bytes differ before view copy";
+    if (!q8_test_matches(src_root, src_data) || !q8_test_matches(dst, expected)) {
+        return "copy precondition differs";
     }
 
-    memcpy(expected.data() + row_bytes, src_data, row_bytes);
-    ggml_backend_tensor_copy(src, view);
-    ggml_backend_tensor_get(dst, actual.data(), 0, actual.size());
-    return actual == expected ? "" : "destination bytes differ after view copy";
+    memcpy(expected.data() + row_bytes, src_data.data() + src->view_offs, row_bytes);
+    if (async) {
+        ggml_backend_tensor_copy_async(src_backend, backend, src, view);
+        ggml_backend_synchronize(backend);
+    } else {
+        ggml_backend_tensor_copy(src, view);
+    }
+    return q8_test_matches(src_root, src_data) && q8_test_matches(dst, expected) ? "" : "copy changed unexpected root bytes";
+}
+
+static std::string test_q8_nd_byte_write(ggml_backend_t backend, bool is_memset) {
+    constexpr int64_t width = 64;
+    constexpr int64_t rows = 4;
+    const auto type = GGML_TYPE_Q8_0;
+    ggml_context_ptr ctx(ggml_init({3 * ggml_tensor_overhead(), nullptr, true}));
+    GGML_ASSERT(ctx);
+
+    auto * root = ggml_new_tensor_2d(ctx.get(), type, width, rows);
+    const size_t row_bytes = ggml_row_size(type, width);
+    auto * view = ggml_view_1d(ctx.get(), root, width, row_bytes);
+    auto * chunked = is_memset ? nullptr : ggml_new_tensor_2d(ctx.get(), type, width, rows);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    if (!buffer) {
+        return "failed to allocate tensors";
+    }
+
+    auto expected = q8_test_bytes(root, 0);
+    const size_t block_size = ggml_type_size(type);
+    if (chunked) {
+        ggml_backend_buffer_clear(buffer.get(), 0);
+        const size_t split = block_size - 1;
+        std::vector<uint8_t> tail_only(expected.size());
+        memcpy(tail_only.data() + split, expected.data() + split, expected.size() - split);
+        ggml_backend_tensor_set(chunked, expected.data() + split, split, expected.size() - split);
+        if (!q8_test_matches(chunked, tail_only)) {
+            return "destination bytes differ after writing the initial tail chunk";
+        }
+        ggml_backend_tensor_set(chunked, expected.data(), 0, split);
+        if (!q8_test_matches(chunked, expected)) {
+            return "destination bytes differ after out-of-order chunked upload";
+        }
+    }
+    ggml_backend_tensor_set(root, expected.data(), 0, expected.size());
+    if (!q8_test_matches(root, expected)) {
+        return "destination bytes differ before range write";
+    }
+
+    const size_t offset = block_size - 3;
+    const size_t count = 8;
+    const size_t view_start = row_bytes + offset;
+    if (is_memset) {
+        const size_t scale_size = sizeof(ggml_fp16_t);
+        ggml_backend_tensor_memset(root, 0, 0, scale_size);
+        std::fill_n(expected.begin(), scale_size, 0);
+        if (!q8_test_matches(root, expected)) {
+            return "destination bytes differ after scale memset";
+        }
+        ggml_backend_tensor_memset(view, 0x35, offset, count);
+        std::fill_n(expected.begin() + view_start, count, 0x35);
+        if (!q8_test_matches(root, expected)) {
+            return "destination bytes differ after view memset";
+        }
+        ggml_backend_tensor_memset(root, 0x06, 0, expected.size());
+        std::fill(expected.begin(), expected.end(), 0x06);
+    } else {
+        for (size_t i = offset; i < offset + count; ++i) {
+            expected[i] ^= 0x11;
+        }
+        ggml_backend_tensor_set(root, expected.data() + offset, offset, count);
+        if (!q8_test_matches(root, expected)) {
+            return "destination bytes differ after partial set";
+        }
+        for (size_t i = view_start; i < view_start + count; ++i) {
+            expected[i] ^= 0x33;
+        }
+        ggml_backend_tensor_set(view, expected.data() + view_start, offset, count);
+    }
+    return q8_test_matches(root, expected) ? "" : "destination bytes differ after final range write";
+}
+
+static std::string test_q8_nested_view_write(ggml_backend_t backend) {
+    constexpr int64_t width = 64;
+    const auto type = GGML_TYPE_Q8_0;
+    const size_t row_bytes = ggml_row_size(type, width);
+    ggml_context_ptr ctx(ggml_init({3 * ggml_tensor_overhead(), nullptr, true}));
+    GGML_ASSERT(ctx);
+    auto * root = ggml_new_tensor_2d(ctx.get(), type, width, 4);
+    auto * parent = ggml_view_2d(ctx.get(), root, width, 3, row_bytes, row_bytes);
+    auto * view = ggml_view_1d(ctx.get(), parent, width, row_bytes + 1);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    if (!buffer) {
+        return "failed to allocate tensors";
+    }
+
+    // Reconnect the view chain after allocation so the backend must add both offsets.
+    const size_t absolute = 2 * row_bytes + 1;
+    GGML_ASSERT(view->view_src == root && view->view_offs == absolute);
+    view->view_src = parent;
+    view->view_offs = row_bytes + 1;
+
+    auto expected = q8_test_bytes(root, 0);
+    const auto replacement = q8_test_bytes(view, 7);
+    ggml_backend_tensor_set(root, expected.data(), 0, expected.size());
+    if (!q8_test_matches(root, expected)) {
+        return "destination bytes differ before nested view write";
+    }
+    ggml_backend_tensor_set(view, replacement.data(), 0, replacement.size());
+    memcpy(expected.data() + absolute, replacement.data(), replacement.size());
+    return q8_test_matches(root, expected) && q8_test_matches(view, replacement) ? "" : "nested view bytes differ";
+}
+
+// The explicit rejection case runs in its own process and exits from the abort callback.
+struct q8_rejection_probe {
+    const ggml_tensor * root;
+    const std::vector<uint8_t> * expected;
+    const char * params;
+};
+
+static const q8_rejection_probe * active_q8_rejection = nullptr;
+
+static bool test_q8_view_write_rejection(ggml_backend_t backend, const char * params) {
+    const bool is_memset = params && strcmp(params, "op=memset") == 0;
+    if (!is_memset && (!params || strcmp(params, "op=set") != 0)) {
+        fprintf(stderr, "Q8_VIEW_WRITE_REJECT requires -p op=set or -p op=memset\n");
+        return false;
+    }
+    constexpr int64_t width = 64;
+    const auto type = GGML_TYPE_Q8_0;
+    const size_t row_bytes = ggml_row_size(type, width);
+    ggml_context_ptr ctx(ggml_init({2 * ggml_tensor_overhead(), nullptr, true}));
+    GGML_ASSERT(ctx);
+    auto * root = ggml_new_tensor_2d(ctx.get(), type, width, 4);
+    auto * view = ggml_view_2d(ctx.get(), root, width, 2, 2 * row_bytes, row_bytes);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    if (!buffer) {
+        return false;
+    }
+    GGML_ASSERT(!ggml_is_contiguous(view));
+    const auto expected = q8_test_bytes(root, 0);
+    ggml_backend_tensor_set(root, expected.data(), 0, expected.size());
+    if (!q8_test_matches(root, expected)) {
+        return false;
+    }
+
+    const q8_rejection_probe probe{root, &expected, params};
+    active_q8_rejection = &probe;
+    const auto old_callback = ggml_set_abort_callback([](const char * message) {
+        ggml_set_abort_callback(nullptr);
+        const auto & check = *active_q8_rejection;
+        if (!strstr(message, "CANN Q8_0 write requires contiguous tensor and storage") ||
+            !q8_test_matches(check.root, *check.expected)) {
+            fprintf(stderr, "Q8_VIEW_WRITE_REJECT(%s): FAIL (%s)\n", check.params, message);
+            std::fflush(stderr);
+            std::_Exit(EXIT_FAILURE);
+        }
+        printf("Q8_VIEW_WRITE_REJECT(%s): OK (entire root unchanged)\n", check.params);
+        std::fflush(stdout);
+        std::_Exit(EXIT_SUCCESS);
+    });
+    if (is_memset) {
+        ggml_backend_tensor_memset(view, 0x5a, 0, ggml_nbytes(view));
+    } else {
+        const std::vector<uint8_t> data(ggml_nbytes(view), 0x5a);
+        ggml_backend_tensor_set(view, data.data(), 0, data.size());
+    }
+    ggml_set_abort_callback(old_callback);
+    active_q8_rejection = nullptr;
+    fprintf(stderr, "Q8_VIEW_WRITE_REJECT(%s): FAIL (write was accepted)\n", params);
+    return false;
 }
 
 static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mode mode, const char * op_names_filter, const char * params_filter,
                          printer * output_printer, const char * test_file_path, int parallel_workers) {
+    const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+    if (mode == MODE_TEST && op_names_filter && strcmp(op_names_filter, "Q8_VIEW_WRITE_REJECT") == 0) {
+        return strcmp(reg_name, "CANN") == 0 && test_q8_view_write_rejection(backend, params_filter);
+    }
+
     auto filter_test_cases = [](std::vector<std::unique_ptr<test_case>> & test_cases, const char * params_filter) {
         if (params_filter == nullptr) {
             return;
@@ -11581,6 +11786,37 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
         std::atomic<size_t> tests_run = 0;
         std::vector<std::string> failed_tests;
         std::mutex failed_tests_mutex;
+
+        if (!test_file_path && (strcmp(reg_name, "CANN") == 0 || strcmp(reg_name, "CPU") == 0)) {
+            const auto report = [&](const char * op, const char * params, const auto & run) {
+                if (!op_names_filter_selects(op_names_filter, op) ||
+                    (params_filter && !std::regex_search(params, std::regex(params_filter)))) {
+                    return;
+                }
+                const std::string error = run();
+                const bool passed = error.empty();
+                output_printer->print_test_result(test_result(
+                    ggml_backend_name(backend), op, params, "test", true, passed, error));
+                tests_run++;
+                if (passed) {
+                    n_ok++;
+                } else {
+                    failed_tests.push_back(std::string(op) + "(" + params + ")");
+                }
+            };
+            report("Q8_VIEW_COPY", "type=q8_0,ne=[64,4],row=1", [&] {
+                return test_q8_view_copy(backend, backend_cpu.get(), q8_copy_route::CPU_TO_BACKEND);
+            });
+            report("Q8_VIEW_COPY", "route=backend_sync", [&] {
+                return test_q8_view_copy(backend, backend_cpu.get(), q8_copy_route::BACKEND_SYNC);
+            });
+            report("Q8_VIEW_COPY", "route=backend_async", [&] {
+                return test_q8_view_copy(backend, backend_cpu.get(), q8_copy_route::BACKEND_ASYNC);
+            });
+            report("Q8_ND_BYTE_WRITE", "op=set", [&] { return test_q8_nd_byte_write(backend, false); });
+            report("Q8_ND_BYTE_WRITE", "op=memset", [&] { return test_q8_nd_byte_write(backend, true); });
+            report("Q8_ND_BYTE_WRITE", "op=nested_view_set", [&] { return test_q8_nested_view_write(backend); });
+        }
 
         // Each worker grabs a chunk of cases at a time. The chunk shrinks as we
         // run out of work so that a few slow tests at the tail get spread across
@@ -11654,23 +11890,6 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
 
             if (workers_started == 0 && !test_cases.empty()) {
                 return false;
-            }
-        }
-
-        const char * copy_params = "type=q8_0,ne=[64,4],row=1";
-        const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
-        if (!test_file_path && (strcmp(reg_name, "CANN") == 0 || strcmp(reg_name, "CPU") == 0) &&
-                op_names_filter_selects(op_names_filter, "Q8_VIEW_COPY") &&
-                (!params_filter || std::regex_search(copy_params, std::regex(params_filter)))) {
-            const std::string error = test_q8_view_copy(backend, backend_cpu.get());
-            const bool passed = error.empty();
-            output_printer->print_test_result(test_result(
-                ggml_backend_name(backend), "Q8_VIEW_COPY", copy_params, "test", true, passed, error));
-            tests_run++;
-            if (passed) {
-                n_ok++;
-            } else {
-                failed_tests.push_back(std::string("Q8_VIEW_COPY(") + copy_params + ")");
             }
         }
 

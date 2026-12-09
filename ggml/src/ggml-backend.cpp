@@ -20,6 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <cctype>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -505,7 +507,7 @@ static void ggml_backend_observer_wait(ggml_backend_t backend, struct ggml_cgrap
 
 enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(backend);
-    if (const char * required = getenv("GGML_REQUIRED_DEVICE")) {
+    if (const char * required = getenv("GGML_REQUIRED_DEVICE"); required && *required) {
         const char * actual = ggml_backend_dev_name(backend->device);
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             if (!ggml_is_view_op(cgraph->nodes[i]->op) && cgraph->nodes[i]->op != GGML_OP_NONE) {
@@ -1132,6 +1134,18 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
     }
 }
 
+static bool ggml_backend_env_flag_enabled(const char * value) {
+    if (!value || !*value || strcmp(value, "0") == 0) {
+        return false;
+    }
+    const std::string_view flag(value);
+    const auto matches = [flag](std::string_view disabled) {
+        return std::equal(flag.begin(), flag.end(), disabled.begin(), disabled.end(),
+                          [](unsigned char ch, char expected) { return std::tolower(ch) == expected; });
+    };
+    return !matches("false") && !matches("off") && !matches("no");
+}
+
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // reset splits
@@ -1369,7 +1383,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     // but assigning any actual compute node to the trailing CPU fallback is an
     // error.  Keep this check independent of GGML_SCHED_DEBUG so it has negligible
     // overhead and does not emit the full graph for every evaluation.
-    if (getenv("GGML_SCHED_STRICT_ACCEL") != nullptr) {
+    if (ggml_backend_env_flag_enabled(getenv("GGML_SCHED_STRICT_ACCEL"))) {
         const int cpu_backend_id = sched->n_backends - 1;
         for (int i = 0; i < graph->n_nodes; ++i) {
             struct ggml_tensor * node = graph->nodes[i];
@@ -1756,6 +1770,36 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
             struct ggml_tensor * input = split->inputs[input_id];
             struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
+
+            if (input_id + 1 < split->n_inputs && !(input->flags & GGML_TENSOR_FLAG_INPUT) &&
+                input_backend && input_backend != split_backend &&
+                strncmp(ggml_backend_name(input_backend), "RPC", 3) == 0 &&
+                strncmp(ggml_backend_name(split_backend), "CANN", 4) == 0) {
+                using copy_batch = bool (*)(ggml_backend_t, ggml_backend_t, const ggml_tensor * const *,
+                                            ggml_tensor * const *, size_t);
+                auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(input_backend));
+                auto copy = reg ? (copy_batch)ggml_backend_reg_get_proc_address(
+                    reg, "ggml_backend_rpc_copy_batch") : nullptr;
+                if (copy) {
+                    const ggml_tensor * sources[8];
+                    ggml_tensor * targets[8];
+                    size_t count = 0;
+                    for (int j = input_id; j < split->n_inputs && count < 8; ++j) {
+                        auto * tensor = split->inputs[j];
+                        if ((tensor->flags & GGML_TENSOR_FLAG_INPUT) ||
+                            ggml_backend_sched_get_tensor_backend(sched, tensor) != input_backend) {
+                            break;
+                        }
+                        sources[count] = tensor;
+                        targets[count] = tensor_copy(tensor, split_backend_id, sched->cur_copy);
+                        ++count;
+                    }
+                    if (copy(input_backend, split_backend, sources, targets, count)) {
+                        input_id += int(count) - 1;
+                        continue;
+                    }
+                }
+            }
 
             if (input->flags & GGML_TENSOR_FLAG_INPUT) {
                 // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done

@@ -861,7 +861,7 @@ struct ggml_backend_cann_buffer_context {
     std::mutex tracker_mutex;   ///< Protects the trackers map
     std::unordered_map<void *, std::unique_ptr<TensorSetTracker>> trackers;
     std::unordered_map<void *, cann_q8_nz_shape> q8_nz;
-    std::recursive_mutex q8_write_mutex;
+    std::mutex q8_write_mutex;
 
     /**
      * @brief Constructor to initialize the CANN buffer context.
@@ -942,9 +942,10 @@ static bool ggml_backend_buft_is_cann(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cann_buffer_type_name;
 }
 
-static const ggml_tensor * cann_q8_storage(const ggml_tensor * tensor, size_t & offset) {
+static const ggml_tensor * cann_tensor_storage(const ggml_tensor * tensor, size_t & offset) {
     offset = 0;
     while (tensor->view_src) {
+        GGML_ASSERT(tensor->view_offs <= SIZE_MAX - offset);
         offset += tensor->view_offs;
         tensor = tensor->view_src;
     }
@@ -956,7 +957,7 @@ static std::optional<cann_q8_nz_shape> cann_find_q8_nz(const ggml_tensor * tenso
         return std::nullopt;
     }
     size_t offset;
-    const auto * storage = cann_q8_storage(tensor, offset);
+    const auto * storage = cann_tensor_storage(tensor, offset);
     if (!storage->buffer || !ggml_backend_buft_is_cann(storage->buffer->buft)) {
         return std::nullopt;
     }
@@ -968,6 +969,30 @@ static std::optional<cann_q8_nz_shape> cann_find_q8_nz(const ggml_tensor * tenso
 
 bool ggml_cann_q8_is_nz(const ggml_tensor * tensor) {
     return cann_find_q8_nz(tensor).has_value();
+}
+
+bool ggml_cann_f16_nz_eligible(const ggml_tensor * tensor) {
+    static const bool enabled = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
+    // Only use NZ for complete 16x16 tiles. FP32 is not supported by TransMatmulWeight.
+    return enabled && tensor->type == GGML_TYPE_F16 && !tensor->view_src &&
+           ggml_is_contiguous(tensor) && ggml_n_dims(tensor) == 2 &&
+           tensor->ne[0] % 16 == 0 && tensor->ne[1] % 16 == 0 && is_matmul_weight(tensor);
+}
+
+static const ggml_tensor * cann_f16_nz_copy_source(const ggml_tensor * op) {
+    if (!op || (op->op != GGML_OP_DUP && op->op != GGML_OP_CONT)) {
+        return nullptr;
+    }
+    const auto * src = op->src[0];
+    if (!src || src->type != GGML_TYPE_F16) {
+        return nullptr;
+    }
+    size_t offset;
+    const auto * storage = cann_tensor_storage(src, offset);
+    if (storage->buffer && !ggml_backend_buft_is_cann(storage->buffer->buft)) {
+        return nullptr;
+    }
+    return ggml_cann_f16_nz_eligible(storage) ? storage : nullptr;
 }
 
 static bool cann_q8_nz_eligible(const ggml_tensor * tensor) {
@@ -989,7 +1014,7 @@ static void cann_q8_nz_to_nd(ggml_backend_cann_context & ctx, const ggml_tensor 
                             ggml_cann_pool_alloc & allocation) {
     const auto shape = cann_find_q8_nz(tensor).value();
     size_t offset;
-    const auto * storage = cann_q8_storage(tensor, offset);
+    const auto * storage = cann_tensor_storage(tensor, offset);
     const size_t quant_bytes = size_t(shape.k) * shape.n;
     const size_t scale_bytes = quant_bytes / QK8_0 * sizeof(uint16_t);
     const size_t total_bytes = quant_bytes + scale_bytes;
@@ -1161,7 +1186,7 @@ static void ggml_backend_cann_transform_back_q4_0(const ggml_tensor * tensor, vo
  * @param dst Pointer to the destination buffer where transformed data will be
  * stored.
  */
-static void ggml_backend_cann_transform_q8_0(ggml_tensor * tensor, const void * src, void * dst) {
+static void ggml_backend_cann_transform_q8_0(const ggml_tensor * tensor, const void * src, void * dst) {
     int64_t n_elems     = ggml_nelements(tensor);
     int64_t groups      = n_elems / QK8_0;
     size_t  quant_bytes = n_elems * sizeof(uint8_t);
@@ -1169,12 +1194,12 @@ static void ggml_backend_cann_transform_q8_0(ggml_tensor * tensor, const void * 
     uint8_t *  quant_offset = (uint8_t *) dst;
     uint16_t * scale_offset = (uint16_t *) ((char *) dst + quant_bytes);
 
-    for (int i = 0; i < groups; i++) {
-        const block_q8_0 * group = (const block_q8_0 *) ((const char *) src + i * sizeof(block_q8_0));
-        *scale_offset            = group->d;
+    for (int64_t i = 0; i < groups; i++) {
+        const char * group = (const char *) src + i * sizeof(block_q8_0);
+        memcpy(scale_offset, group, sizeof(uint16_t));
         scale_offset++;
         size_t group_quant_size = QK8_0 * sizeof(uint8_t);
-        memcpy(quant_offset, group->qs, group_quant_size);
+        memcpy(quant_offset, group + offsetof(block_q8_0, qs), group_quant_size);
         quant_offset += group_quant_size;
     }
 }
@@ -1435,60 +1460,15 @@ static void cann_q8_weight_to_nz(ggml_backend_cann_buffer_context * ctx, ggml_te
 static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
                                                void * data, size_t offset, size_t size);
 
-// TODO: need handle tensor which has paddings.
-/**
- * @brief Set tensor data in a CANN buffer.
- *
- * This function sets tensor data in a CANN buffer, handling transformations
- * if needed based on the tensor's type. It supports multi-threaded calls
- * where different threads write different chunks of the same tensor.
- *
- * For quantized tensors (Q4_0/Q8_0), data is staged in a host buffer and
- * the format transform is deferred until all chunks are written.
- * For NZ weight tensors, chunks are uploaded directly but the ND-to-NZ
- * conversion is deferred until all chunks are written.
- *
- * @param buffer The CANN buffer where the tensor data will be set.
- * @param tensor Pointer to the tensor whose data will be set.
- * @param data Pointer to the source data to be copied into the tensor.
- * @param offset Offset in the source data from where to start copying.
- * @param size Size of the data to be copied, in bytes.
- */
-static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
-                                                ggml_tensor *         tensor,
-                                                const void *          data,
-                                                size_t                offset,
-                                                size_t                size) {
-    ggml_backend_cann_buffer_context * ctx = (ggml_backend_cann_buffer_context *) buffer->context;
-
-    ggml_cann_set_device(ctx->device);
-
-    // Only check env once.
-    static bool weight_to_nz = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
-
-    std::unique_lock<std::recursive_mutex> q8_write_lock(ctx->q8_write_mutex, std::defer_lock);
-    if (ggml_cann_q8_is_nz(tensor)) {
-        q8_write_lock.lock();
-    }
-
+// Stage chunked quantized uploads until the whole tensor can be transformed.
+static void cann_set_tensor(ggml_backend_cann_buffer_context * ctx, ggml_tensor * tensor,
+                            const void * data, size_t offset, size_t size) {
     bool is_quantized = need_transform(tensor->type);
-    bool is_nz        = !is_quantized && tensor->type != GGML_TYPE_BF16 && weight_to_nz &&
-                 is_matmul_weight((const ggml_tensor *) tensor);
+    bool is_nz        = ggml_cann_f16_nz_eligible(tensor);
 
     // Plain tensor (not quantized, not NZ): direct copy, no tracking needed
     if (!is_quantized && !is_nz) {
         ACL_CHECK(ggml_cann_memcpy((char *) tensor->data + offset, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE));
-        return;
-    }
-
-    if ((tensor->view_src || offset != 0 || size != ggml_nbytes(tensor)) && ggml_cann_q8_is_nz(tensor)) {
-        size_t view_offset;
-        const auto * storage = cann_q8_storage(tensor, view_offset);
-        std::vector<uint8_t> original(ggml_nbytes(storage));
-        ggml_backend_cann_buffer_get_tensor(buffer, storage, original.data(), 0, original.size());
-        GGML_ASSERT(view_offset + offset + size <= original.size());
-        memcpy(original.data() + view_offset + offset, data, size);
-        ggml_backend_cann_buffer_set_tensor(buffer, const_cast<ggml_tensor *>(storage), original.data(), 0, original.size());
         return;
     }
 
@@ -1497,25 +1477,7 @@ static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
         if (is_quantized) {
             void * transform_buffer = malloc(size);
             ggml_backend_cann_transform(tensor, data, transform_buffer);
-            if (tensor->type == GGML_TYPE_Q8_0 && tensor->view_src && ggml_is_contiguous(tensor) &&
-                    ggml_is_contiguous(tensor->view_src) && tensor->view_offs % sizeof(block_q8_0) == 0) {
-                const ggml_tensor * storage = tensor->view_src;
-                const size_t storage_size = ggml_nbytes(storage);
-                GGML_ASSERT(tensor->view_offs <= storage_size && size <= storage_size - tensor->view_offs);
-
-                // ND storage keeps the quantized values and scales in separate planes.
-                const size_t first_block = tensor->view_offs / sizeof(block_q8_0);
-                const size_t quant_bytes = ggml_nelements(tensor);
-                const size_t scale_bytes = size - quant_bytes;
-                char * base = (char *) storage->data;
-                ACL_CHECK(ggml_cann_memcpy(base + first_block * QK8_0, quant_bytes, transform_buffer,
-                                          quant_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
-                ACL_CHECK(ggml_cann_memcpy(base + ggml_nelements(storage) + first_block * sizeof(uint16_t),
-                                          scale_bytes, (char *) transform_buffer + quant_bytes, scale_bytes,
-                                          ACL_MEMCPY_HOST_TO_DEVICE));
-            } else {
-                ACL_CHECK(ggml_cann_memcpy(tensor->data, size, transform_buffer, size, ACL_MEMCPY_HOST_TO_DEVICE));
-            }
+            ACL_CHECK(ggml_cann_memcpy(tensor->data, size, transform_buffer, size, ACL_MEMCPY_HOST_TO_DEVICE));
             free(transform_buffer);
             cann_q8_weight_to_nz(ctx, tensor);
         } else {
@@ -1567,6 +1529,138 @@ static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
     }
 }
 
+static void cann_q8_nd_write(const ggml_tensor * storage, size_t start, size_t size, const void * data, uint8_t value) {
+    auto * base = static_cast<uint8_t *>(storage->data);
+    if (start == 0 && size == ggml_nbytes(storage)) {
+        if (data) {
+            std::unique_ptr<uint8_t[]> packed(new uint8_t[size]);
+            ggml_backend_cann_transform_q8_0(storage, data, packed.get());
+            ACL_CHECK(ggml_cann_memcpy(base, size, packed.get(), size, ACL_MEMCPY_HOST_TO_DEVICE));
+        } else {
+            ACL_CHECK(aclrtMemset(base, size, value, size));
+        }
+        return;
+    }
+
+    // A logical range maps to one interval in each of the two ND planes.
+    constexpr size_t block_size = sizeof(block_q8_0);
+    constexpr size_t scale_size = sizeof(uint16_t);
+    const auto scales_before = [](size_t logical) {
+        return logical / block_size * scale_size + std::min(logical % block_size, size_t(scale_size));
+    };
+    const size_t scale_start = scales_before(start);
+    const size_t scale_bytes = scales_before(start + size) - scale_start;
+    const size_t quant_bytes = size - scale_bytes;
+    auto * quants = base + (start - scale_start);
+    auto * scales = base + ggml_nelements(storage) + scale_start;
+
+    if (!data) {
+        if (quant_bytes) {
+            ACL_CHECK(aclrtMemset(quants, quant_bytes, value, quant_bytes));
+        }
+        if (scale_bytes) {
+            ACL_CHECK(aclrtMemset(scales, scale_bytes, value, scale_bytes));
+        }
+        return;
+    }
+    if (quant_bytes == 0 || scale_bytes == 0) {
+        ACL_CHECK(ggml_cann_memcpy(quant_bytes ? quants : scales, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE));
+        return;
+    }
+
+    std::unique_ptr<uint8_t[]> packed(new uint8_t[size]);
+    size_t quant_pos = 0;
+    size_t scale_pos = quant_bytes;
+    for (size_t copied = 0; copied < size;) {
+        const size_t in_block = (start + copied) % block_size;
+        const bool is_scale = in_block < scale_size;
+        const size_t end = is_scale ? scale_size : block_size;
+        const size_t count = std::min(size - copied, end - in_block);
+        size_t & pos = is_scale ? scale_pos : quant_pos;
+        memcpy(packed.get() + pos, static_cast<const uint8_t *>(data) + copied, count);
+        pos += count;
+        copied += count;
+    }
+    ACL_CHECK(ggml_cann_memcpy(quants, quant_bytes, packed.get(), quant_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(ggml_cann_memcpy(scales, scale_bytes, packed.get() + quant_bytes, scale_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+}
+
+static void cann_q8_write(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
+                          size_t offset, size_t size, const void * data, uint8_t value) {
+    size_t view_offset;
+    auto * storage = const_cast<ggml_tensor *>(cann_tensor_storage(tensor, view_offset));
+    if (storage->type != GGML_TYPE_Q8_0 || !ggml_is_contiguous(tensor) || !ggml_is_contiguous(storage)) {
+        GGML_ABORT("CANN Q8_0 write requires contiguous tensor and storage");
+    }
+    const size_t storage_bytes = ggml_nbytes(storage);
+    GGML_ASSERT(view_offset <= storage_bytes && offset <= storage_bytes - view_offset);
+    const size_t start = view_offset + offset;
+    GGML_ASSERT(size <= storage_bytes - start);
+
+    auto * ctx = static_cast<ggml_backend_cann_buffer_context *>(buffer->context);
+    const bool eligible = cann_q8_nz_eligible(storage);
+    std::unique_lock<std::mutex> lock(ctx->q8_write_mutex, std::defer_lock);
+    if (eligible || ggml_cann_q8_is_nz(storage)) {
+        lock.lock();
+    }
+
+    const bool whole = start == 0 && size == storage_bytes;
+    if (lock.owns_lock() && ggml_cann_q8_is_nz(storage)) {
+        std::vector<uint8_t> original;
+        if (!whole || !data) {
+            original.resize(storage_bytes);
+            if (!whole) {
+                ggml_backend_cann_buffer_get_tensor(buffer, storage, original.data(), 0, storage_bytes);
+            }
+            if (data) {
+                memcpy(original.data() + start, data, size);
+            } else {
+                memset(original.data() + start, value, size);
+            }
+            data = original.data();
+        }
+        cann_set_tensor(ctx, storage, data, 0, storage_bytes);
+        return;
+    }
+
+    // Only a root upload can complete the initial NZ conversion.
+    if (eligible && tensor == storage && data) {
+        if (whole) {
+            ctx->remove_tracker(storage);
+        }
+        cann_set_tensor(ctx, storage, data, start, size);
+        return;
+    }
+
+    cann_q8_nd_write(storage, start, size, data, value);
+    if (eligible) {
+        // Preserve logical writes when a pending root upload is converted to NZ.
+        std::lock_guard<std::mutex> tracker_lock(ctx->tracker_mutex);
+        auto pending = ctx->trackers.find(storage->data);
+        if (pending != ctx->trackers.end()) {
+            auto & staged = pending->second->host_buffer;
+            GGML_ASSERT(staged.size() == storage_bytes);
+            if (data) {
+                memcpy(staged.data() + start, data, size);
+            } else {
+                memset(staged.data() + start, value, size);
+            }
+        }
+    }
+}
+
+static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
+                                                const void * data, size_t offset, size_t size) {
+    auto * ctx = static_cast<ggml_backend_cann_buffer_context *>(buffer->context);
+    ggml_cann_set_device(ctx->device);
+    if (tensor->type == GGML_TYPE_Q8_0) {
+        GGML_ASSERT(data);
+        cann_q8_write(buffer, tensor, offset, size, data, 0);
+        return;
+    }
+    cann_set_tensor(ctx, tensor, data, offset, size);
+}
+
 /**
  * @brief Get tensor data from a CANN buffer.
  *
@@ -1589,11 +1683,14 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
 
     ggml_cann_set_device(ctx->device);
 
+    size_t view_offset;
+    const auto * storage = cann_tensor_storage(tensor, view_offset);
     if (auto shape = cann_find_q8_nz(tensor)) {
-        size_t view_offset;
-        const auto * storage = cann_q8_storage(tensor, view_offset);
+        const size_t storage_bytes = ggml_nbytes(storage);
+        GGML_ASSERT(view_offset <= storage_bytes && offset <= storage_bytes - view_offset);
+        GGML_ASSERT(size <= storage_bytes - view_offset - offset);
         const size_t count = size_t(shape->k) * shape->n;
-        std::vector<uint8_t> packed(ggml_nbytes(storage)), nd(packed.size()), original(packed.size());
+        std::vector<uint8_t> packed(storage_bytes), nd(packed.size()), original(packed.size());
         ACL_CHECK(ggml_cann_memcpy(packed.data(), packed.size(), storage->data, packed.size(), ACL_MEMCPY_DEVICE_TO_HOST));
         for (int64_t n = 0; n < shape->n; ++n) {
             for (int64_t k = 0; k < shape->k; k += 32) {
@@ -1603,12 +1700,34 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
         }
         memcpy(nd.data() + count, packed.data() + count, packed.size() - count);
         ggml_backend_cann_transform_back(storage, nd.data(), original.data());
-        GGML_ASSERT(view_offset + offset + size <= original.size());
         memcpy(data, original.data() + view_offset + offset, size);
         return;
     }
 
-    if (!need_transform(tensor->type)) {
+    if (ggml_cann_f16_nz_eligible(storage)) {
+        constexpr size_t tile = 16;
+        constexpr size_t element_bytes = sizeof(ggml_fp16_t);
+        const size_t row_bytes = storage->ne[0] * element_bytes;
+        const size_t tile_bytes = tile * element_bytes;
+        const size_t row_tiles = storage->ne[1] / tile;
+        std::vector<uint8_t> packed(ggml_nbytes(storage));
+        ACL_CHECK(ggml_cann_memcpy(packed.data(), packed.size(), storage->data, packed.size(), ACL_MEMCPY_DEVICE_TO_HOST));
+        size_t pos = view_offset + offset;
+        GGML_ASSERT(pos <= packed.size() && size <= packed.size() - pos);
+        auto * result = static_cast<uint8_t *>(data);
+        while (size > 0) {
+            const size_t row = pos / row_bytes;
+            const size_t col_byte = pos % row_bytes;
+            const size_t in_tile = col_byte % tile_bytes;
+            const size_t block = col_byte / tile_bytes * row_tiles + row / tile;
+            const size_t src = (block * tile + row % tile) * tile_bytes + in_tile;
+            const size_t count = std::min(size, tile_bytes - in_tile);
+            memcpy(result, packed.data() + src, count);
+            result += count;
+            pos += count;
+            size -= count;
+        }
+    } else if (!need_transform(tensor->type)) {
         ACL_CHECK(ggml_cann_memcpy(data, size, (char *) tensor->data + offset, size, ACL_MEMCPY_DEVICE_TO_HOST));
     } else {
         if (tensor->view_src || offset != 0 || size != ggml_nbytes(tensor)) {
@@ -1617,10 +1736,10 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
             // converting just the blocks covered by that range.
             const size_t block_size = ggml_type_size(tensor->type);
             const size_t quant_size = tensor->type == GGML_TYPE_Q8_0 ? QK8_0 : QK4_0 / 2;
-            const ggml_tensor * storage = tensor->view_src ? tensor->view_src : tensor;
-            const size_t storage_offset = tensor->view_src ? tensor->view_offs : 0;
-            const size_t start = storage_offset + offset;
-            GGML_ASSERT(start + size <= ggml_nbytes(storage));
+            const size_t storage_bytes = ggml_nbytes(storage);
+            GGML_ASSERT(view_offset <= storage_bytes && offset <= storage_bytes - view_offset);
+            const size_t start = view_offset + offset;
+            GGML_ASSERT(size <= storage_bytes - start);
             const size_t first_block = start / block_size;
             const size_t last_block  = (start + size - 1) / block_size + 1;
             const size_t block_count = last_block - first_block;
@@ -1649,6 +1768,11 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
     }
 }
 
+static bool cann_q8_needs_logical_copy(const ggml_tensor * tensor) {
+    return tensor->type == GGML_TYPE_Q8_0 &&
+           (tensor->view_src || !ggml_is_contiguous(tensor) || ggml_cann_q8_is_nz(tensor));
+}
+
 /**
  * @brief Copy tensor data between CANN buffers if possible.
  *
@@ -1665,7 +1789,8 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
 static bool ggml_backend_cann_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
                                                 const ggml_tensor *   src,
                                                 ggml_tensor *         dst) {
-    if (ggml_cann_q8_is_nz(src) || ggml_cann_q8_is_nz(dst) || cann_q8_nz_eligible(dst)) {
+    if (cann_q8_needs_logical_copy(src) || cann_q8_needs_logical_copy(dst) || cann_q8_nz_eligible(dst) ||
+        ggml_cann_f16_nz_eligible(src) || ggml_cann_f16_nz_eligible(dst)) {
         return false;
     }
     if (ggml_backend_buft_is_cann(src->buffer->buft)) {
@@ -1711,9 +1836,8 @@ static void ggml_backend_cann_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cann_buffer_context * ctx = (ggml_backend_cann_buffer_context *) buffer->context;
 
     ggml_cann_set_device(ctx->device);
-    if (ggml_cann_q8_is_nz(tensor)) {
-        std::vector<uint8_t> bytes(size, value);
-        ggml_backend_cann_buffer_set_tensor(buffer, tensor, bytes.data(), offset, size);
+    if (tensor->type == GGML_TYPE_Q8_0) {
+        cann_q8_write(buffer, tensor, offset, size, nullptr, value);
         return;
     }
     ACL_CHECK(aclrtMemset((char *) tensor->data + offset, size, value, size));
@@ -1825,9 +1949,6 @@ static size_t ggml_backend_cann_buffer_type_get_alloc_size(ggml_backend_buffer_t
     size_t  size = ggml_nbytes(tensor);
     int64_t ne0  = tensor->ne[0];
 
-    // Only check env once.
-    static bool weight_to_nz = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
-
     // last line must bigger than 32, because every single op deal at
     // least 32 bytes.
     // TODO: quantized type?
@@ -1838,8 +1959,7 @@ static size_t ggml_backend_cann_buffer_type_get_alloc_size(ggml_backend_buffer_t
         if (ne0 % MATRIX_ROW_PADDING != 0) {
             size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING);
         }
-    } else if (weight_to_nz && tensor->type != GGML_TYPE_BF16
-               && is_matmul_weight((const ggml_tensor *) tensor)) {
+    } else if (ggml_cann_f16_nz_eligible(tensor)) {
         // NZ format weight are not support quantized yet.
         // If ND tensor transform to NZ, size may changed.
         int64_t shape[] = { tensor->ne[1], tensor->ne[0] };
@@ -2056,7 +2176,7 @@ static bool ggml_cann_compute_forward(ggml_backend_cann_context & ctx, struct gg
         }
         auto shape = cann_find_q8_nz(src).value();
         size_t offset;
-        cann_q8_storage(src, offset);
+        cann_tensor_storage(src, offset);
         const bool direct = dst->op == GGML_OP_MUL_MAT && i == 0 &&
                             ggml_is_contiguous(src) && offset == 0 &&
                             src->ne[0] == shape.k && src->ne[1] == shape.n &&
@@ -2436,11 +2556,12 @@ static bool ggml_backend_cann_cpy_tensor_async(ggml_backend_t      backend_src,
                                                ggml_tensor *       dst) {
     GGML_ASSERT(ggml_backend_is_cann(backend_src) || ggml_backend_is_cann(backend_dst));
 
-    if (ggml_cann_q8_is_nz(src) || ggml_cann_q8_is_nz(dst) || cann_q8_nz_eligible(dst)) {
+    if (cann_q8_needs_logical_copy(src) || cann_q8_needs_logical_copy(dst) || cann_q8_nz_eligible(dst) ||
+        ggml_cann_f16_nz_eligible(src) || ggml_cann_f16_nz_eligible(dst)) {
         return false;
     }
 
-    GGML_ASSERT(!is_matmul_weight((const ggml_tensor *) src));
+    GGML_ASSERT(src->type == GGML_TYPE_Q8_0 || !is_matmul_weight(src));
 
     if (!ggml_backend_buft_is_cann(src->buffer->buft) || !ggml_backend_buft_is_cann(dst->buffer->buft)) {
         return false;
@@ -2794,6 +2915,15 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
  *         completes successfully, otherwise an appropriate error status.
  */
 static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    // RPC and direct callers can submit graphs without checking supports_op.
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const auto * node = cgraph->nodes[i];
+        if (const auto * storage = cann_f16_nz_copy_source(node)) {
+            GGML_LOG_ERROR("%s: %s node \"%s\" cannot read F16 NZ weight \"%s\"\n",
+                           __func__, ggml_op_name(node->op), node->name, storage->name);
+            return GGML_STATUS_FAILED;
+        }
+    }
     ggml_backend_cann_context * cann_ctx = (ggml_backend_cann_context *) backend->context;
     ggml_cann_set_device(cann_ctx->device);
     g_nz_workspaces[cann_ctx->device].clear();
@@ -3004,6 +3134,9 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
             break;
         case GGML_OP_CONT:
             {
+                if (cann_f16_nz_copy_source(op)) {
+                    return false;
+                }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
@@ -3068,9 +3201,10 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
             }
         case GGML_OP_SUM:
             return ggml_is_contiguous_rows(op->src[0]);
+        case GGML_OP_DUP:
+            return cann_f16_nz_copy_source(op) == nullptr;
         case GGML_OP_L2_NORM:
         case GGML_OP_CROSS_ENTROPY_LOSS:
-        case GGML_OP_DUP:
         case GGML_OP_IM2COL:
         case GGML_OP_CONCAT:
         case GGML_OP_REPEAT:
