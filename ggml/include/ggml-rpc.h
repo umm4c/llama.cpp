@@ -7,7 +7,7 @@ extern "C" {
 #endif
 
 #define RPC_PROTO_MAJOR_VERSION    6
-#define RPC_PROTO_MINOR_VERSION    3
+#define RPC_PROTO_MINOR_VERSION    7
 #define RPC_PROTO_PATCH_VERSION    0
 
 #ifdef  __cplusplus
@@ -38,6 +38,20 @@ typedef struct ggml_rpc_profile_record {
 GGML_BACKEND_API bool ggml_backend_rpc_profile_begin(ggml_backend_t backend, uint64_t window, uint32_t capacity);
 GGML_BACKEND_API bool ggml_backend_rpc_profile_end(ggml_backend_t backend, uint64_t window,
         ggml_rpc_profile_record * records, uint32_t capacity, uint32_t * count);
+
+#define GGML_RPC_WEIGHT_KEY_SIZE 32
+
+enum ggml_rpc_weight_status {
+    GGML_RPC_WEIGHT_UNAVAILABLE = 0,
+    GGML_RPC_WEIGHT_UPLOAD = 1,
+    GGML_RPC_WEIGHT_HIT = 2,
+};
+
+// ctx contains only unallocated, contiguous root tensors in stable order.
+GGML_BACKEND_API enum ggml_rpc_weight_status ggml_backend_rpc_acquire_weights(
+        ggml_backend_t backend, struct ggml_context * ctx, const uint8_t key[GGML_RPC_WEIGHT_KEY_SIZE],
+        size_t reserve_bytes, ggml_backend_buffer_t * buffer);
+GGML_BACKEND_API bool ggml_backend_rpc_publish_weights(ggml_backend_buffer_t buffer, uint64_t * upload_bytes);
 
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device);
 

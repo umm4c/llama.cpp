@@ -108,6 +108,7 @@ const ggml_cann_device_info & ggml_cann_info();
 
 void    ggml_cann_set_device(int32_t device);
 bool    ggml_cann_q8_is_nz(const ggml_tensor * tensor);
+bool    ggml_cann_f16_nz_eligible(const ggml_tensor * tensor);
 
 std::optional<std::string> get_env_as_lowercase(const std::string & name);
 bool                       parse_bool(const std::string & value);
@@ -565,6 +566,7 @@ struct ggml_cann_rope_cache {
     // sin/cos cache, used only to accelerate first layer on each device
     void *  sin_cache                  = nullptr;
     void *  cos_cache                  = nullptr;
+    size_t  sincos_capacity            = 0;
     // Properties to check before reusing the sincos cache
     int64_t theta_scale_length         = 0;
     int64_t position_length            = 0;

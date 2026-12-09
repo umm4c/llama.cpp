@@ -1247,6 +1247,17 @@ struct test_case {
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
     virtual bool use_weight_context() { return false; }
 
+    virtual bool compare_backends(ggml_backend_t backend, ggml_backend_t cpu, ggml_tensor * out,
+                                  ggml_backend_eval_callback callback, void * user_data) {
+        auto fused_nodes_to_verify = fusion_test_nodes();
+        if (fused_nodes_to_verify.empty() && run_whole_graph()) {
+            fused_nodes_to_verify.push_back(out);
+        }
+        return ggml_backend_compare_graph_backend(backend, cpu, gf, callback, user_data,
+                                                  run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
+                                                  fused_nodes_to_verify.size());
+    }
+
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;
 
@@ -1341,10 +1352,10 @@ struct test_case {
         }
     }
 
-    test_status_t eval(ggml_backend_t backend1,
-                       ggml_backend_t backend2,
-                       const char *   op_names_filter,
-                       printer *      output_printer) {
+    virtual test_status_t eval(ggml_backend_t backend1,
+                               ggml_backend_t backend2,
+                               const char *   op_names_filter,
+                               printer *      output_printer) {
         mode = MODE_TEST;
 
         ggml_init_params params = {
@@ -1514,13 +1525,7 @@ struct test_case {
             GGML_UNUSED(index);
         };
 
-        std::vector<ggml_tensor *> fused_nodes_to_verify = fusion_test_nodes();
-        if (fused_nodes_to_verify.size() == 0 && run_whole_graph()) {
-            fused_nodes_to_verify.push_back(out);
-        }
-        const bool cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
-                                                               run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
-                                                               fused_nodes_to_verify.size());
+        const bool cmp_ok = compare_backends(backend1, backend2, out, callback, &ud);
 
         // Create test result
         bool        test_passed = ud.ok && cmp_ok;
@@ -2385,11 +2390,15 @@ struct test_get_rows : public test_case {
     }
 };
 
+using q8_nz_query_t = bool (*)(const ggml_tensor *);
+
 struct test_get_rows_q8_nz_strided : public test_get_rows {
     const bool batched;
+    const q8_nz_query_t is_nz;
 
-    explicit test_get_rows_q8_nz_strided(bool batched)
-        : test_get_rows(GGML_TYPE_Q8_0, 512, 2, batched ? 3 : 2, batched ? 2 : 1, batched ? 2 : 1), batched(batched) {}
+    test_get_rows_q8_nz_strided(bool batched, q8_nz_query_t is_nz)
+        : test_get_rows(GGML_TYPE_Q8_0, 512, 2, batched ? 3 : 2, batched ? 2 : 1, batched ? 2 : 1),
+          batched(batched), is_nz(is_nz) {}
 
     std::string vars() override {
         return std::string("nz_strided=1,batched=") + (batched ? "1" : "0");
@@ -2426,6 +2435,92 @@ struct test_get_rows_q8_nz_strided : public test_get_rows {
                 init_tensor_uniform(t);
             }
         }
+    }
+
+    test_status_t eval(ggml_backend_t backend, ggml_backend_t cpu, const char * op_names_filter,
+                       printer * output_printer) override {
+        const auto status = test_get_rows::eval(backend, cpu, op_names_filter, output_printer);
+        return status == test_status_t::NOT_SUPPORTED ? test_status_t::FAIL : status;
+    }
+
+    bool compare_backends(ggml_backend_t backend, ggml_backend_t cpu, ggml_tensor * out,
+                          ggml_backend_eval_callback callback, void * user_data) override {
+        const auto * view = out->src[0];
+        if (!view->view_src || !is_nz(view->view_src) || !is_nz(view)) {
+            printf("expected a packed Q8 NZ root and view ");
+            return false;
+        }
+        if (!ggml_backend_supports_op(backend, out)) {
+            printf("GET_ROWS rejected after upload ");
+            return false;
+        }
+
+        // The shared comparator does not check compute status.
+        auto reference = ggml_backend_graph_copy(cpu, gf);
+        if (!reference.buffer) {
+            return false;
+        }
+        const auto actual_status = ggml_backend_graph_compute(backend, gf);
+        const auto reference_status = ggml_backend_graph_compute(cpu, reference.graph);
+        const bool executed = actual_status == GGML_STATUS_SUCCESS && reference_status == GGML_STATUS_SUCCESS;
+        if (executed) {
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                auto * node = ggml_graph_node(gf, i);
+                if (!ggml_is_view_op(node->op) && !callback(i, node, ggml_graph_node(reference.graph, i), user_data)) {
+                    break;
+                }
+            }
+        } else {
+            printf("graph compute failed [%s: %s, %s: %s] ", ggml_backend_name(backend),
+                   ggml_status_to_string(actual_status), ggml_backend_name(cpu), ggml_status_to_string(reference_status));
+        }
+        ggml_backend_graph_copy_free(reference);
+        return executed;
+    }
+};
+
+struct test_get_rows_q8_nd_strided : public test_case {
+    const q8_nz_query_t is_nz;
+
+    explicit test_get_rows_q8_nd_strided(q8_nz_query_t is_nz) : is_nz(is_nz) {}
+
+    std::string vars() override {
+        return "nd_strided=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * root = ::ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 512, 32);
+        ggml_set_name(root, "test.token_embd.weight");
+        const size_t row = root->nb[1];
+        auto * view = ggml_view_2d(ctx, root, 512, 2, 2 * row, row);
+        return ggml_get_rows(ctx, view, ::ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3));
+    }
+
+    test_status_t eval(ggml_backend_t backend, ggml_backend_t, const char * op_names_filter,
+                       printer * output_printer) override {
+        ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 4, nullptr, true }));
+        GGML_ASSERT(ctx);
+        auto * out = build_graph(ctx.get());
+        current_op_name = op_desc(out);
+        if (!matches_filter(out, op_names_filter)) {
+            return test_status_t::SKIPPED;
+        }
+        GGML_ASSERT(!ggml_is_contiguous(out->src[0]));
+
+        const bool before = ggml_backend_supports_op(backend, out);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+        if (!buf) {
+            return test_status_t::FAIL;
+        }
+        auto * root = out->src[0]->view_src;
+        const std::vector<uint8_t> zeros(ggml_nbytes(root));
+        ggml_backend_tensor_set(root, zeros.data(), 0, zeros.size());
+        const bool after = ggml_backend_supports_op(backend, out);
+        const bool ok = !(is_nz && is_nz(root)) && !before && !after;
+        test_result result(ggml_backend_name(backend), current_op_name, vars(), "test", true, ok,
+                           ok ? "" : "expected an ND root and rejection both before allocation and after upload");
+        print_test_result_locked(output_printer, result);
+        return ok ? test_status_t::OK : test_status_t::FAIL;
     }
 };
 
@@ -5816,6 +5911,21 @@ struct test_rope : public test_case {
     }
 };
 
+struct test_rope_cache_capacity : public test_rope {
+    test_rope_cache_capacity()
+        : test_rope(GGML_TYPE_F32, {32, 4, 257, 1}, 32, GGML_ROPE_TYPE_NEOX, 512, 1.0f, 0.0f, 1.0f) {}
+
+    std::string vars() override { return "cache_capacity"; }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * narrow = test_rope::build_graph(ctx);
+        ggml_tensor * wide = ggml_reshape_3d(ctx, narrow, ne_a[0] * ne_a[1], 1, ne_a[2]);
+        return ggml_rope(ctx, wide, narrow->src[1], wide->ne[0], mode);
+    }
+};
+
 // SenseNova U1.5 generation uses three independent NEOX RoPE axes.  Keep an
 // exact-shape case here because the generic RoPE matrix does not cover its
 // 5,000,000 temporal base or repeated 2-D position patterns.
@@ -8930,9 +9040,12 @@ static const ggml_type other_types[] = {
 #endif
 
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
-static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+static std::vector<std::unique_ptr<test_case>> make_test_cases_eval(ggml_backend_t backend = nullptr) {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
+
+    // Run before other RoPE cases so the coefficient buffers start empty.
+    test_cases.emplace_back(new test_rope_cache_capacity());
 
     // unary ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
@@ -9041,9 +9154,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_get_rows(type,     256,   5,         4, 700, 100, false));
     }
 
-    if (const char * nz = std::getenv("GGML_CANN_Q8_NZ"); nz && strcmp(nz, "1") == 0) {
-        test_cases.emplace_back(new test_get_rows_q8_nz_strided(false));
-        test_cases.emplace_back(new test_get_rows_q8_nz_strided(true));
+    if (backend) {
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (strcmp(ggml_backend_reg_name(reg), "CANN") == 0) {
+            auto is_nz = (q8_nz_query_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cann_q8_is_nz");
+            if (is_nz) {
+                test_cases.emplace_back(new test_get_rows_q8_nz_strided(false, is_nz));
+                test_cases.emplace_back(new test_get_rows_q8_nz_strided(true, is_nz));
+            }
+            test_cases.emplace_back(new test_get_rows_q8_nd_strided(is_nz));
+        }
     }
 
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
@@ -10010,6 +10130,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 6, 4096, 5120, {1, 1}, {1, 1}));
+
+    // Exact multiple of the CANN quantized MatMul split limit.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 65535, 1, 512, {1, 1}, {1, 1}));
 
     // K not a multiple of 32
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 64, 32,  65, {1, 1}, {1, 1}));
@@ -11558,7 +11681,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
         case MODE_TEST:
         case MODE_GRAD:
         case MODE_SUPPORT:
-            test_cases = make_test_cases_eval();
+            test_cases = make_test_cases_eval(backend);
             break;
         case MODE_PERF:
             test_cases = make_test_cases_perf();

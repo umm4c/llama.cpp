@@ -112,6 +112,15 @@ struct llama_context {
 
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
 
+    // Called immediately before process_ubatch for each attempted decode microbatch in processing order.
+    // tokens is the microbatch token count; batch_offset is the cumulative token count of earlier microbatches in the logical batch.
+    // Encoder-only paths do not call it.
+    using ubatch_observer = void (*)(uint32_t tokens, int64_t batch_offset, void * data);
+    void set_ubatch_observer(ubatch_observer observer, void * data) {
+        observe_ubatch = observer;
+        observe_ubatch_data = data;
+    }
+
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
@@ -356,6 +365,8 @@ private:
 
     ggml_abort_callback abort_callback      = nullptr;
     void *              abort_callback_data = nullptr;
+    ubatch_observer observe_ubatch = nullptr;
+    void * observe_ubatch_data = nullptr;
 
     std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns;
 

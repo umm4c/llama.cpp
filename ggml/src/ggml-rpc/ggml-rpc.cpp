@@ -7,7 +7,10 @@
 
 #include <array>
 #include <cinttypes>
+#include <charconv>
+#include <limits>
 #include <optional>
+#include <string_view>
 #include <string>
 #include <vector>
 #include <queue>
@@ -85,10 +88,17 @@ enum rpc_cmd {
     RPC_CMD_SET_TENSOR_NO_CACHE,
     RPC_CMD_TIMING_BEGIN,
     RPC_CMD_TIMING_FINISH,
+    RPC_CMD_ACQUIRE_WEIGHTS,
+    RPC_CMD_PUBLISH_WEIGHTS,
+    RPC_CMD_GET_TENSOR_BATCH, // 26
+    RPC_CMD_GRAPH_CACHE_STORE, // 27
+    RPC_CMD_GRAPH_CACHE_RUN, // 28
     RPC_CMD_COUNT,
 };
 
 static_assert(RPC_CMD_HELLO == 14, "RPC_CMD_HELLO must be always 14");
+static_assert(RPC_CMD_ACQUIRE_WEIGHTS == 24 && RPC_CMD_PUBLISH_WEIGHTS == 25,
+              "Preserve the RPC 6.4 resident-weight commands");
 
 // Try RPC_CMD_SET_TENSOR_HASH first when data size is larger than this threshold
 const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
@@ -147,6 +157,35 @@ struct rpc_msg_get_alloc_size_rsp {
 
 struct rpc_msg_init_tensor_req {
     rpc_tensor tensor;
+};
+
+// The stable model key identifies the contents. Descriptors independently identify
+// the native allocation order and layout within the worker.
+struct rpc_weight_tensor {
+    uint32_t type;
+    uint32_t ne[GGML_MAX_DIMS];
+    char name[GGML_MAX_NAME];
+};
+
+struct rpc_weights_req {
+    uint32_t device;
+    uint32_t count;
+    uint64_t reserve_bytes;
+    uint8_t key[GGML_RPC_WEIGHT_KEY_SIZE];
+};
+
+struct rpc_weights_rsp {
+    uint32_t status;
+    uint64_t handle;
+    uint64_t base;
+    uint64_t bytes;
+    uint64_t generation;
+    // Followed by one uint64_t offset per requested tensor.
+};
+
+struct rpc_publish_weights_rsp {
+    uint8_t published;
+    uint64_t uploaded_bytes;
 };
 
 struct rpc_msg_alloc_buffer_req {
@@ -273,6 +312,8 @@ struct ggml_backend_rpc_buffer_context {
     std::shared_ptr<rpc_dispatcher>   dispatcher;
     void                            * base_ptr;
     uint64_t                          remote_ptr;
+    ggml_rpc_weight_status            weight_status = GGML_RPC_WEIGHT_UNAVAILABLE;
+    ggml_backend_rpc_device_context * weight_device = nullptr;
 };
 
 // RPC helper functions
@@ -374,6 +415,8 @@ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, 
 
 // RPC client-side implementation
 
+static constexpr uint8_t rpc_transport_minor = 7;
+
 // Performs HELLO handshake with transport auto-negotiation.
 // Advertises local capabilities via conn_caps; if the server responds with
 // matching capabilities, the socket is upgraded transparently.
@@ -388,6 +431,12 @@ static bool negotiate_hello(const std::shared_ptr<socket_t> & sock, uint8_t & se
 
     if (response.major != RPC_PROTO_MAJOR_VERSION || response.minor > RPC_PROTO_MINOR_VERSION) {
         GGML_LOG_ERROR("RPC server version mismatch: %d.%d.%d\n",
+                       response.major, response.minor, response.patch);
+        return false;
+    }
+    // The 6.5 and 6.6 experimental workers used different transport command IDs.
+    if (response.minor >= 5 && response.minor < rpc_transport_minor) {
+        GGML_LOG_ERROR("RPC server version %d.%d.%d is ambiguous; rebuild the worker with RPC 6.7 or later\n",
                        response.major, response.minor, response.patch);
         return false;
     }
@@ -437,6 +486,19 @@ private:
     std::condition_variable cvar;
 };
 
+static constexpr size_t graph_cache_slots = 96;
+static constexpr size_t graph_cache_max_wire = 256 * 1024;
+struct graph_cache_key {
+    uint32_t device;
+    uint32_t slot;
+};
+
+
+static bool rpc_feature_enabled(const char * name) {
+    const char * value = std::getenv(name);
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
 class rpc_dispatcher {
 public:
     rpc_dispatcher() {
@@ -456,8 +518,13 @@ public:
     bool profile_end(uint64_t window, ggml_rpc_profile_record * records, uint32_t capacity, uint32_t * count);
     void profile_submission(uint32_t device, uint32_t n_nodes, bool reused);
 
+    bool supports_resident_weights() const { return server_minor >= 4; }
     bool supports_timing() const { return server_minor >= 3; }
     bool supports_uncached_upload() const { return server_minor >= 2; }
+
+    bool supports_batch_readback() const { return server_minor >= rpc_transport_minor && batch_readback; }
+    bool supports_graph_cache() const { return server_minor >= rpc_transport_minor && cache_graphs; }
+    void submit_cached_graph(uint32_t device, uint32_t nodes, const uint8_t * bytes, size_t size);
 
     void start(const std::string & endpoint);
     void work();
@@ -483,7 +550,16 @@ private:
     socket_ptr       sock;
     std::atomic_bool running;
     std::thread      thread;
+    const bool batch_readback = rpc_feature_enabled("GGML_RPC_BATCH_READBACK");
+    const bool cache_graphs = rpc_feature_enabled("GGML_RPC_GRAPH_CACHE");
     uint8_t server_minor = 0;
+    struct cached_descriptor {
+        size_t hash = 0;
+        std::shared_ptr<std::vector<uint8_t>> message;
+    };
+    std::array<cached_descriptor, graph_cache_slots> graph_cache;
+    size_t next_graph_slot = 0;
+    std::mutex graph_cache_mutex;
     uint64_t profile_window = 0;
     uint32_t profile_capacity = 0;
     uint64_t profile_total = 0;
@@ -547,6 +623,12 @@ static void rpc_dispatcher_trampoline(rpc_dispatcher * dispatcher)
 }
 
 void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size) {
+    std::unique_lock<std::mutex> lock(graph_cache_mutex, std::defer_lock);
+    if (cmd == RPC_CMD_FREE_BUFFER) {
+        lock.lock();
+        graph_cache = {};
+        next_graph_slot = 0;
+    }
     auto msg = std::make_shared<rpc_msg>();
     msg->cmd = cmd;
     msg->input = input;
@@ -701,6 +783,7 @@ static void ggml_backend_rpc_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     auto request = std::make_shared<rpc_msg_free_buffer_req>();
     request->remote_ptr = ctx->remote_ptr;
     ctx->dispatcher->send(RPC_CMD_FREE_BUFFER, request, sizeof(*request));
+    if (ctx->weight_device) ctx->weight_device->last_graph_uid = 0;
     delete ctx;
 }
 
@@ -795,6 +878,10 @@ static void ggml_backend_rpc_buffer_memset_tensor(
 
 static rpc_cmd tensor_upload_command(const std::shared_ptr<rpc_dispatcher> & dispatcher, const ggml_tensor * tensor, size_t size) {
     ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    if (buffer && ggml_backend_buffer_is_rpc(buffer) &&
+            static_cast<ggml_backend_rpc_buffer_context *>(buffer->context)->weight_status == GGML_RPC_WEIGHT_UPLOAD) {
+        return RPC_CMD_SET_TENSOR_NO_CACHE;
+    }
     if (size > HASH_THRESHOLD && buffer &&
         ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         dispatcher->supports_uncached_upload()) {
@@ -1058,6 +1145,63 @@ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tenso
     ctx->dispatcher->send_async(command, input_ptr, input_size);
 }
 
+static constexpr size_t readback_max_items = 8;
+static constexpr size_t readback_max_bytes = 512 * 1024;
+
+static bool rpc_copy_batch(ggml_backend_t source, ggml_backend_t target,
+                           const ggml_tensor * const * inputs, ggml_tensor * const * outputs, size_t count) {
+    if (count < 2 || count > readback_max_items) {
+        return false;
+    }
+    auto * rpc = static_cast<ggml_backend_rpc_context *>(source->context);
+    if (!rpc->dispatcher->supports_batch_readback()) {
+        return false;
+    }
+    auto requests = std::make_shared<std::array<rpc_msg_get_tensor_req, readback_max_items>>();
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto * src = inputs[i];
+        auto * dst = outputs[i];
+        auto * buf = src->view_src ? src->view_src->buffer : src->buffer;
+        auto * dst_buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
+        if (!buf || !dst_buf || !src->data || !dst->data || !ggml_backend_buffer_is_rpc(buf) ||
+            ggml_backend_buffer_is_rpc(dst_buf) ||
+            ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            ggml_backend_buffer_get_usage(dst_buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            (src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16 && src->type != GGML_TYPE_BF16) ||
+            !ggml_are_same_layout(src, dst)) {
+            return false;
+        }
+        auto * context = static_cast<ggml_backend_rpc_buffer_context *>(buf->context);
+        const size_t size = ggml_nbytes(src);
+        if (rpc->dispatcher != context->dispatcher || !size || size > readback_max_bytes - total) {
+            return false;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            const auto a = reinterpret_cast<uintptr_t>(dst->data);
+            const auto b = reinterpret_cast<uintptr_t>(outputs[j]->data);
+            if (a < b ? b - a < size : a - b < (*requests)[j].size) {
+                return false;
+            }
+        }
+        (*requests)[i] = {serialize_tensor(src), 0, size};
+        total += size;
+    }
+
+    std::vector<uint8_t> response(total);
+    rpc->dispatcher->send(RPC_CMD_GET_TENSOR_BATCH,
+                         std::shared_ptr<const void>(requests, requests->data()),
+                         count * sizeof(rpc_msg_get_tensor_req), response.data(), response.size());
+    ggml_backend_synchronize(target);
+    size_t offset = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t size = (*requests)[i].size;
+        ggml_backend_tensor_set(outputs[i], response.data() + offset, 0, size);
+        offset += size;
+    }
+    return true;
+}
+
 static void ggml_backend_rpc_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_rpc_context * ctx = (ggml_backend_rpc_context *)backend->context;
     auto request = std::make_shared<rpc_msg_get_tensor_req>();
@@ -1120,25 +1264,56 @@ static uint8_t * serialize_graph(uint32_t device, const ggml_cgraph * cgraph, co
     return output;
 }
 
+void rpc_dispatcher::submit_cached_graph(uint32_t device, uint32_t nodes, const uint8_t * bytes, size_t size) {
+    const auto hash = std::hash<std::string_view>{}({reinterpret_cast<const char *>(bytes), size});
+    std::lock_guard<std::mutex> guard(graph_cache_mutex);
+    for (size_t slot = 0; slot < graph_cache.size(); ++slot) {
+        const auto & entry = graph_cache[slot];
+        if (entry.message && entry.hash == hash && entry.message->size() == sizeof(graph_cache_key) + size &&
+            memcmp(entry.message->data() + sizeof(graph_cache_key), bytes, size) == 0) {
+            auto key = std::make_shared<graph_cache_key>(graph_cache_key{device, uint32_t(slot)});
+            profile_submission(device, nodes, true);
+            send_async(RPC_CMD_GRAPH_CACHE_RUN, key, sizeof(*key));
+            return;
+        }
+    }
+
+    const auto slot = next_graph_slot++ % graph_cache.size();
+    const graph_cache_key key{device, uint32_t(slot)};
+    auto message = std::make_shared<std::vector<uint8_t>>(sizeof(key) + size);
+    memcpy(message->data(), &key, sizeof(key));
+    memcpy(message->data() + sizeof(key), bytes, size);
+    graph_cache[slot] = {hash, message};
+    profile_submission(device, nodes, false);
+    send_async(RPC_CMD_GRAPH_CACHE_STORE, std::shared_ptr<const void>(message, message->data()), message->size());
+}
+
 static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_rpc_context * rpc_ctx = (ggml_backend_rpc_context *)backend->context;
     ggml_backend_dev_t rpc_dev = ggml_backend_get_device(backend);
     ggml_backend_rpc_device_context * rpc_dev_ctx = (ggml_backend_rpc_device_context *)rpc_dev->context;
 
     GGML_ASSERT(cgraph->n_nodes > 0);
-    bool reuse = cgraph->uid != 0 && rpc_dev_ctx->last_graph_uid == cgraph->uid;
-    rpc_ctx->dispatcher->profile_submission(rpc_ctx->device, cgraph->n_nodes, reuse);
-    if (reuse) {
+    if (cgraph->uid != 0 && rpc_dev_ctx->last_graph_uid == cgraph->uid) {
+        rpc_ctx->dispatcher->profile_submission(rpc_ctx->device, cgraph->n_nodes, true);
         auto request = std::make_shared<rpc_msg_graph_recompute_req>();
         request->device = rpc_ctx->device;
         rpc_ctx->dispatcher->send_async(RPC_CMD_GRAPH_RECOMPUTE, request, sizeof(*request));
-    } else {
-        rpc_dev_ctx->last_graph_uid = cgraph->uid;
-        size_t input_size = 0;
-        uint8_t * input = serialize_graph(rpc_ctx->device, cgraph, rpc_ctx->dispatcher, &input_size);
-        std::shared_ptr<uint8_t> input_ptr(input, std::default_delete<uint8_t[]>());
-        rpc_ctx->dispatcher->send_async(RPC_CMD_GRAPH_COMPUTE, input_ptr, input_size);
+        return GGML_STATUS_SUCCESS;
     }
+
+    size_t size = 0;
+    std::shared_ptr<uint8_t> wire(serialize_graph(rpc_ctx->device, cgraph, rpc_ctx->dispatcher, &size),
+                                  std::default_delete<uint8_t[]>());
+    if (rpc_ctx->dispatcher->supports_graph_cache() && size <= graph_cache_max_wire) {
+        // Cache commands restore the server's legacy graph slot after execution.
+        rpc_ctx->dispatcher->submit_cached_graph(rpc_ctx->device, cgraph->n_nodes, wire.get(), size);
+        return GGML_STATUS_SUCCESS;
+    }
+
+    rpc_dev_ctx->last_graph_uid = cgraph->uid;
+    rpc_ctx->dispatcher->profile_submission(rpc_ctx->device, cgraph->n_nodes, false);
+    rpc_ctx->dispatcher->send_async(RPC_CMD_GRAPH_COMPUTE, wire, size);
     return GGML_STATUS_SUCCESS;
 }
 
@@ -1153,6 +1328,82 @@ bool ggml_backend_rpc_profile_end(ggml_backend_t backend, uint64_t window,
     if (!ggml_backend_is_rpc(backend)) return false;
     auto * ctx = static_cast<ggml_backend_rpc_context *>(backend->context);
     return ctx->dispatcher->profile_end(window, records, capacity, count);
+}
+
+static constexpr uint32_t max_resident_tensors = 8192;
+
+ggml_rpc_weight_status ggml_backend_rpc_acquire_weights(
+        ggml_backend_t backend, ggml_context * ctx, const uint8_t key[GGML_RPC_WEIGHT_KEY_SIZE],
+        size_t reserve_bytes, ggml_backend_buffer_t * buffer) {
+    *buffer = nullptr;
+    if (!ggml_backend_is_rpc(backend)) return GGML_RPC_WEIGHT_UNAVAILABLE;
+    auto * rpc = static_cast<ggml_backend_rpc_context *>(backend->context);
+    if (!rpc->dispatcher->supports_resident_weights()) return GGML_RPC_WEIGHT_UNAVAILABLE;
+
+    std::vector<ggml_tensor *> tensors;
+    std::vector<rpc_weight_tensor> descriptors;
+    for (auto * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
+        if (tensor->buffer || tensor->data || tensor->view_src || tensor->op != GGML_OP_NONE ||
+                !ggml_is_contiguous(tensor) || ggml_is_empty(tensor) || tensors.size() == max_resident_tensors) {
+            return GGML_RPC_WEIGHT_UNAVAILABLE;
+        }
+        rpc_weight_tensor desc{};
+        desc.type = tensor->type;
+        for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+            if (tensor->ne[dim] > std::numeric_limits<int32_t>::max()) return GGML_RPC_WEIGHT_UNAVAILABLE;
+            desc.ne[dim] = tensor->ne[dim];
+        }
+        snprintf(desc.name, sizeof(desc.name), "%s", tensor->name);
+        tensors.push_back(tensor);
+        descriptors.push_back(desc);
+    }
+    if (tensors.empty()) return GGML_RPC_WEIGHT_UNAVAILABLE;
+
+    rpc_weights_req header{rpc->device, static_cast<uint32_t>(tensors.size()), reserve_bytes, {}};
+    memcpy(header.key, key, sizeof(header.key));
+    auto request = std::make_shared<std::vector<uint8_t>>(
+        sizeof(header) + descriptors.size() * sizeof(rpc_weight_tensor));
+    memcpy(request->data(), &header, sizeof(header));
+    memcpy(request->data() + sizeof(header), descriptors.data(), request->size() - sizeof(header));
+    std::vector<uint8_t> data(sizeof(rpc_weights_rsp) + tensors.size() * sizeof(uint64_t));
+    rpc->dispatcher->send(RPC_CMD_ACQUIRE_WEIGHTS,
+        std::shared_ptr<const void>(request, request->data()), request->size(), data.data(), data.size());
+
+    rpc_weights_rsp response;
+    memcpy(&response, data.data(), sizeof(response));
+    auto status = static_cast<ggml_rpc_weight_status>(response.status);
+    if (status == GGML_RPC_WEIGHT_UNAVAILABLE) return status;
+    GGML_ASSERT(status == GGML_RPC_WEIGHT_UPLOAD || status == GGML_RPC_WEIGHT_HIT);
+    auto * context = new ggml_backend_rpc_buffer_context{
+        rpc->dispatcher, reinterpret_cast<void *>(response.base), response.handle, status,
+        static_cast<ggml_backend_rpc_device_context *>(ggml_backend_get_device(backend)->context)};
+    *buffer = ggml_backend_buffer_init(ggml_backend_get_default_buffer_type(backend),
+        ggml_backend_rpc_buffer_interface, context, response.bytes);
+    ggml_backend_buffer_set_usage(*buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        uint64_t offset;
+        memcpy(&offset, data.data() + sizeof(response) + i * sizeof(offset), sizeof(offset));
+        GGML_ASSERT(offset <= response.bytes && ggml_nbytes(tensors[i]) <= response.bytes - offset);
+        // The worker calculated native layout and initialized storage. A hit only
+        // attaches descriptors and must not run buffer initialization again.
+        tensors[i]->buffer = *buffer;
+        tensors[i]->data = reinterpret_cast<void *>(response.base + offset);
+    }
+    return status;
+}
+
+bool ggml_backend_rpc_publish_weights(ggml_backend_buffer_t buffer, uint64_t * upload_bytes) {
+    if (!ggml_backend_buffer_is_rpc(buffer)) return false;
+    auto * ctx = static_cast<ggml_backend_rpc_buffer_context *>(buffer->context);
+    if (ctx->weight_status != GGML_RPC_WEIGHT_UPLOAD) return false;
+    auto request = std::make_shared<rpc_msg_free_buffer_req>();
+    request->remote_ptr = ctx->remote_ptr;
+    rpc_publish_weights_rsp response{};
+    ctx->dispatcher->send(RPC_CMD_PUBLISH_WEIGHTS, request, sizeof(*request), &response, sizeof(response));
+    if (upload_bytes) *upload_bytes = response.uploaded_bytes;
+    if (!response.published) return false;
+    ctx->weight_status = GGML_RPC_WEIGHT_HIT;
+    return true;
 }
 
 static bool rpc_timing_begin(ggml_backend_t backend, const int * ends, size_t count) {
@@ -1285,16 +1536,47 @@ void ggml_backend_rpc_get_device_memory(const char * endpoint, uint32_t device, 
 
 // RPC server-side implementation
 
+struct rpc_resident_weights {
+    struct range {
+        uint64_t offset;
+        uint64_t bytes;
+        bool received = false;
+    };
+
+    explicit rpc_resident_weights(size_t byte_limit) : limit(byte_limit) {}
+
+    const size_t limit;
+    uint64_t next_lease = 0;
+    uint64_t generation = 0;
+    uint32_t device = 0;
+    std::array<uint8_t, GGML_RPC_WEIGHT_KEY_SIZE> key{};
+    std::vector<uint8_t> descriptors;
+    std::vector<range> ranges;
+    ggml_backend_buffer_ptr buffer;
+    bool ready = false;
+    uint64_t uploaded = 0;
+
+    void discard() {
+        buffer.reset();
+        descriptors.clear();
+        ranges.clear();
+        ready = false;
+        uploaded = 0;
+    }
+};
+
 class rpc_server {
 public:
-    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
-        : backends(std::move(all_backends)), cache_dir(cache_dir) {
+    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir, rpc_resident_weights & weights)
+        : backends(std::move(all_backends)), cache_dir(cache_dir), weights(weights) {
         stored_graphs.resize(backends.size());
     }
     ~rpc_server();
 
     void hello(rpc_msg_hello_rsp & response);
     bool alloc_buffer(const rpc_msg_alloc_buffer_req & request, rpc_msg_alloc_buffer_rsp & response);
+    bool acquire_weights(const std::vector<uint8_t> & input, std::vector<uint8_t> & output);
+    bool publish_weights(uint64_t lease, rpc_publish_weights_rsp & response);
     bool get_alignment(const rpc_msg_get_alignment_req & request, rpc_msg_get_alignment_rsp & response);
     bool get_max_size(const rpc_msg_get_max_size_req & request, rpc_msg_get_max_size_rsp & response);
     bool buffer_get_base(const rpc_msg_buffer_get_base_req & request, rpc_msg_buffer_get_base_rsp & response);
@@ -1305,6 +1587,9 @@ public:
     bool set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response);
     bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
     bool copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response);
+    bool graph_cache_store(const std::vector<uint8_t> & input);
+    bool graph_cache_run(const graph_cache_key & key);
+    bool get_tensor_batch(const std::vector<uint8_t> & input, std::vector<uint8_t> & response);
     bool graph_compute(const std::vector<uint8_t> & input);
     bool graph_recompute(const rpc_msg_graph_recompute_req & request);
     bool timing_begin(const std::vector<uint8_t> & input);
@@ -1321,6 +1606,9 @@ public:
     };
 
 private:
+    ggml_backend_buffer_t find_buffer(uint64_t handle) const;
+    bool uses_resident_storage(const ggml_tensor * tensor) const;
+    void release_weights();
     bool get_cached_file(uint64_t hash, std::vector<uint8_t> & data);
     ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor);
     ggml_tensor * create_node(uint64_t id,
@@ -1331,9 +1619,17 @@ private:
 
     std::vector<ggml_backend_t> backends;
     const char * cache_dir;
+    rpc_resident_weights & weights;
+    uint64_t weight_lease = 0;
     std::unordered_set<ggml_backend_buffer_t> buffers;
     // store the last computed graph for each backend
     std::vector<stored_graph> stored_graphs;
+    struct cached_graph {
+        uint32_t device = UINT32_MAX;
+        stored_graph state{};
+    };
+    std::array<cached_graph, graph_cache_slots> graph_cache;
+
     ggml_backend_t timing_backend = nullptr;
     ggml_backend_timing_finish_t timing_finish_fn = nullptr;
     using profile_clock = std::chrono::steady_clock;
@@ -1476,6 +1772,129 @@ bool rpc_server::get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_
     return true;
 }
 
+ggml_backend_buffer_t rpc_server::find_buffer(uint64_t handle) const {
+    if (weight_lease && handle == weight_lease) return weights.buffer.get();
+    auto buffer = reinterpret_cast<ggml_backend_buffer_t>(handle);
+    return buffers.count(buffer) ? buffer : nullptr;
+}
+
+bool rpc_server::uses_resident_storage(const ggml_tensor * tensor) const {
+    return tensor && weights.buffer && tensor->buffer == weights.buffer.get();
+}
+
+void rpc_server::release_weights() {
+    if (!weight_lease) return;
+    ggml_backend_synchronize(backends[weights.device]);
+    graph_cache = {};
+    stored_graphs[weights.device].graph = nullptr;
+    if (!weights.ready) weights.discard();
+    weight_lease = 0;
+}
+
+bool rpc_server::acquire_weights(const std::vector<uint8_t> & input, std::vector<uint8_t> & output) {
+    rpc_weights_req req{};
+    if (input.size() < sizeof(req)) return false;
+    memcpy(&req, input.data(), sizeof(req));
+    if (!req.count || req.count > max_resident_tensors || req.device >= backends.size() ||
+            input.size() != sizeof(req) + req.count * sizeof(rpc_weight_tensor)) return false;
+
+    output.resize(sizeof(rpc_weights_rsp) + req.count * sizeof(uint64_t), 0);
+    if (!weights.limit || weight_lease) return true;
+    const auto * descriptors = input.data() + sizeof(req);
+    const auto descriptor_size = input.size() - sizeof(req);
+    auto backend = backends[req.device];
+    size_t free_bytes, total_bytes;
+    ggml_backend_dev_memory(ggml_backend_get_device(backend), &free_bytes, &total_bytes);
+    if (req.reserve_bytes > free_bytes) return true;
+    const bool hit = weights.ready;
+    if (hit) {
+        if (weights.device != req.device || memcmp(weights.key.data(), req.key, sizeof(req.key)) != 0 ||
+                weights.descriptors.size() != descriptor_size ||
+                memcmp(weights.descriptors.data(), descriptors, descriptor_size) != 0) return true;
+    } else {
+        auto buft = ggml_backend_get_default_buffer_type(backend);
+        const uint64_t limit = std::min<uint64_t>({weights.limit, free_bytes - req.reserve_bytes,
+                                                  ggml_backend_buft_get_max_size(buft)});
+        const auto alignment = ggml_backend_buft_get_alignment(buft);
+        ggml_context_ptr ctx{ggml_init({req.count * ggml_tensor_overhead(), nullptr, true})};
+        if (!ctx) return true;
+        std::vector<rpc_resident_weights::range> ranges;
+        ranges.reserve(req.count);
+        uint64_t bytes = 0;
+        for (uint32_t i = 0; i < req.count; ++i) {
+            rpc_weight_tensor desc;
+            memcpy(&desc, descriptors + i * sizeof(desc), sizeof(desc));
+            if (desc.type >= GGML_TYPE_COUNT || !memchr(desc.name, 0, sizeof(desc.name))) return true;
+            const auto type = static_cast<ggml_type>(desc.type);
+            const auto block = ggml_blck_size(type);
+            if (block <= 0 || !desc.ne[0] || desc.ne[0] % block) return true;
+            uint64_t logical = ggml_type_size(type) * (uint64_t(desc.ne[0]) / block);
+            if (!logical || logical > limit) return true;
+            int64_t shape[GGML_MAX_DIMS];
+            for (unsigned dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+                shape[dim] = desc.ne[dim];
+                if (!shape[dim] || shape[dim] > std::numeric_limits<int32_t>::max()) return true;
+                if (dim) {
+                    if (uint64_t(shape[dim]) > limit / logical) return true;
+                    logical *= shape[dim];
+                }
+            }
+            auto * tensor = ggml_new_tensor(ctx.get(), type, GGML_MAX_DIMS, shape);
+            ggml_set_name(tensor, desc.name);
+            const uint64_t size = ggml_backend_buft_get_alloc_size(buft, tensor);
+            const uint64_t pad = (alignment - size % alignment) % alignment;
+            if (size < logical || size > limit - bytes || pad > limit - bytes - size) return true;
+            ranges.push_back({bytes, logical});
+            bytes += size + pad;
+        }
+        ggml_backend_buffer_ptr buffer{ggml_backend_buft_alloc_buffer(buft, bytes)};
+        if (!buffer) return true;
+        const auto physical_bytes = ggml_backend_buffer_get_size(buffer.get());
+        if (physical_bytes > limit) return true;
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        auto * base = static_cast<char *>(ggml_backend_buffer_get_base(buffer.get()));
+        size_t i = 0;
+        for (auto * tensor = ggml_get_first_tensor(ctx.get()); tensor; tensor = ggml_get_next_tensor(ctx.get(), tensor)) {
+            if (ggml_backend_tensor_alloc(buffer.get(), tensor, base + ranges[i++].offset) != GGML_STATUS_SUCCESS ||
+                    tensor->extra != nullptr) return true;
+        }
+        weights.buffer = std::move(buffer);
+        weights.device = req.device;
+        memcpy(weights.key.data(), req.key, sizeof(req.key));
+        weights.descriptors.assign(descriptors, descriptors + descriptor_size);
+        weights.ranges = std::move(ranges);
+    }
+    // Normal buffer IDs contain a worker pointer. The tagged lease belongs
+    // only to this connection and changes at each acquisition.
+    weight_lease = (uint64_t{1} << 63) | ++weights.next_lease;
+    rpc_weights_rsp response{
+        hit ? GGML_RPC_WEIGHT_HIT : GGML_RPC_WEIGHT_UPLOAD,
+        weight_lease, reinterpret_cast<uint64_t>(ggml_backend_buffer_get_base(weights.buffer.get())),
+        ggml_backend_buffer_get_size(weights.buffer.get()), weights.generation};
+    memcpy(output.data(), &response, sizeof(response));
+    for (size_t i = 0; i < weights.ranges.size(); ++i) {
+        memcpy(output.data() + sizeof(response) + i * sizeof(uint64_t), &weights.ranges[i].offset, sizeof(uint64_t));
+    }
+    GGML_LOG_INFO("RPC resident weights: %s device=%u bytes=%" PRIu64 " generation=%" PRIu64 "\n",
+        hit ? "hit" : "upload", req.device, response.bytes, response.generation);
+    return true;
+}
+
+bool rpc_server::publish_weights(uint64_t lease, rpc_publish_weights_rsp & response) {
+    if (!weight_lease || lease != weight_lease || weights.ready) return true;
+    response.uploaded_bytes = weights.uploaded;
+    if (std::any_of(weights.ranges.begin(), weights.ranges.end(), [](const auto & range) { return !range.received; })) {
+        return true;
+    }
+    ggml_backend_synchronize(backends[weights.device]);
+    weights.ready = true;
+    ++weights.generation;
+    response.published = 1;
+    GGML_LOG_INFO("RPC resident weights: published device=%u uploaded=%" PRIu64 " generation=%" PRIu64 "\n",
+        weights.device, weights.uploaded, weights.generation);
+    return true;
+}
+
 bool rpc_server::alloc_buffer(const rpc_msg_alloc_buffer_req & request, rpc_msg_alloc_buffer_rsp & response) {
     uint32_t dev_id = request.device;
     if (dev_id >= backends.size()) {
@@ -1523,8 +1942,8 @@ bool rpc_server::get_max_size(const rpc_msg_get_max_size_req & request, rpc_msg_
 
 bool rpc_server::buffer_get_base(const rpc_msg_buffer_get_base_req & request, rpc_msg_buffer_get_base_rsp & response) {
     LOG_DBG("[%s] remote_ptr: %" PRIx64 "\n", __func__, request.remote_ptr);
-    ggml_backend_buffer_t buffer = reinterpret_cast<ggml_backend_buffer_t>(request.remote_ptr);
-    if (buffers.find(buffer) == buffers.end()) {
+    ggml_backend_buffer_t buffer = find_buffer(request.remote_ptr);
+    if (!buffer) {
         GGML_LOG_ERROR("[%s] buffer not found\n", __func__);
         return false;
     }
@@ -1534,12 +1953,17 @@ bool rpc_server::buffer_get_base(const rpc_msg_buffer_get_base_req & request, rp
 }
 
 bool rpc_server::free_buffer(const rpc_msg_free_buffer_req & request) {
+    if (weight_lease && request.remote_ptr == weight_lease) {
+        release_weights();
+        return true;
+    }
     LOG_DBG("[%s] remote_ptr: %" PRIx64 "\n", __func__, request.remote_ptr);
     ggml_backend_buffer_t buffer = reinterpret_cast<ggml_backend_buffer_t>(request.remote_ptr);
     if (buffers.find(buffer) == buffers.end()) {
         GGML_LOG_ERROR("[%s] buffer not found\n", __func__);
         return false;
     }
+    graph_cache = {};
     ggml_backend_buffer_free(buffer);
     buffers.erase(buffer);
     return true;
@@ -1571,6 +1995,7 @@ bool rpc_server::memset_tensor(const rpc_msg_memset_tensor_req & request) {
         return false;
     }
 
+    if (uses_resident_storage(tensor)) return false;
     const uint64_t tensor_size = ggml_nbytes(tensor);
     if (request.offset > tensor_size || request.size > tensor_size - request.offset) {
         GGML_LOG_ERROR("[%s] tensor region (offset=%" PRIu64 ", size=%" PRIu64 ") out of tensor bounds [0, %" PRIu64 ")\n",
@@ -1627,10 +2052,7 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
     for (uint32_t i = 0; i < GGML_MAX_DIMS; i++) {
         result->nb[i] = tensor->nb[i];
     }
-    result->buffer = reinterpret_cast<ggml_backend_buffer_t>(tensor->buffer);
-    if (result->buffer && buffers.find(result->buffer) == buffers.end()) {
-        result->buffer = nullptr;
-    }
+    result->buffer = find_buffer(tensor->buffer);
 
     if (result->buffer) {
         // require that the tensor data does not go beyond the buffer end
@@ -1676,6 +2098,24 @@ bool rpc_server::set_tensor(const std::vector<uint8_t> & input, bool cache) {
         return false;
     }
     LOG_DBG("[%s] buffer: %p, data: %p, offset: %" PRIu64 ", size: %zu\n", __func__, (void*)tensor->buffer, tensor->data, offset, size);
+
+    if (uses_resident_storage(tensor)) {
+        if (weights.ready || offset || cache || in_tensor->view_src || size != ggml_nbytes(tensor)) return false;
+        const auto base = reinterpret_cast<uint64_t>(ggml_backend_buffer_get_base(tensor->buffer));
+        const auto at = in_tensor->data - base;
+        auto range = std::lower_bound(weights.ranges.begin(), weights.ranges.end(), at,
+            [](const auto & entry, uint64_t position) { return entry.offset < position; });
+        if (range == weights.ranges.end() || range->offset != at || range->bytes != size || range->received) return false;
+        rpc_weight_tensor desc;
+        memcpy(&desc, weights.descriptors.data() + (range - weights.ranges.begin()) * sizeof(desc), sizeof(desc));
+        if (desc.type != in_tensor->type || memcmp(desc.ne, in_tensor->ne, sizeof(desc.ne)) ||
+                memcmp(desc.name, in_tensor->name, sizeof(desc.name)) || !ggml_is_contiguous(tensor)) return false;
+        const auto * data = input.data() + sizeof(rpc_tensor) + sizeof(offset);
+        ggml_backend_tensor_set(tensor, data, 0, size);
+        range->received = true;
+        weights.uploaded += size;
+        return true;
+    }
 
     // sanitize tensor->data
     {
@@ -1745,6 +2185,7 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
         GGML_LOG_ERROR("[%s] error deserializing tensor\n", __func__);
         return false;
     }
+    if (uses_resident_storage(tensor)) return false;
     LOG_DBG("[%s] buffer: %p, data: %p, offset: %" PRIu64 ", size: %zu, hash: %" PRIx64 "\n",
             __func__, (void*)tensor->buffer, tensor->data, request.offset, size, request.hash);
 
@@ -1780,6 +2221,7 @@ bool rpc_server::init_tensor(const rpc_msg_init_tensor_req & request) {
         GGML_LOG_ERROR("Null tensor pointer passed to server init_tensor function.\n");
         return false;
     }
+    if (uses_resident_storage(tensor)) return false;
     LOG_DBG("[%s] buffer: %p, data: %p\n", __func__, (void*)tensor->buffer, tensor->data);
     // Call the backend's buffer_init_tensor function
     ggml_backend_buffer_t buffer = tensor->buffer;
@@ -1836,6 +2278,31 @@ bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<
     return true;
 }
 
+bool rpc_server::get_tensor_batch(const std::vector<uint8_t> & input, std::vector<uint8_t> & response) {
+    const size_t count = input.size() / sizeof(rpc_msg_get_tensor_req);
+    if (count < 2 || count > readback_max_items || input.size() % sizeof(rpc_msg_get_tensor_req)) {
+        return false;
+    }
+    std::array<rpc_msg_get_tensor_req, readback_max_items> requests;
+    memcpy(requests.data(), input.data(), input.size());
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!requests[i].size || requests[i].size > readback_max_bytes - total) {
+            return false;
+        }
+        total += requests[i].size;
+    }
+    response.reserve(total);
+    std::vector<uint8_t> slice;
+    for (size_t i = 0; i < count; ++i) {
+        if (!get_tensor(requests[i], slice)) {
+            return false;
+        }
+        response.insert(response.end(), slice.begin(), slice.end());
+    }
+    return true;
+}
+
 bool rpc_server::copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response) {
     struct ggml_init_params params {
         /*.mem_size   =*/ 2*ggml_tensor_overhead(),
@@ -1853,6 +2320,7 @@ bool rpc_server::copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_co
         return false;
     }
 
+    if (uses_resident_storage(dst)) return false;
     uint64_t src_size   = (uint64_t) ggml_nbytes(src);
     uint64_t dst_data   = (uint64_t) dst->data;
     uint64_t dst_base   = (uint64_t) ggml_backend_buffer_get_base(dst->buffer);
@@ -1930,6 +2398,11 @@ ggml_tensor * rpc_server::create_node(uint64_t id,
         }
     }
     result->view_offs = tensor->view_offs;
+    if (result->view_src && (uses_resident_storage(result) || uses_resident_storage(result->view_src))) {
+        const auto source = reinterpret_cast<uint64_t>(result->view_src->data);
+        if (result->buffer != result->view_src->buffer || tensor->data < source ||
+                tensor->data - source != tensor->view_offs) return nullptr;
+    }
     return result;
 }
 
@@ -1997,6 +2470,49 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
             GGML_LOG_ERROR("[%s] failed to create graph node %d (id=%" PRId64 ")\n", __func__, i, id);
             return false;
         }
+        const auto * node = graph->nodes[i];
+        if (node && weight_lease) {
+            const auto reject = [&](const ggml_tensor * tensor, const char * reason) {
+                const auto op = static_cast<unsigned>(node->op);
+                GGML_LOG_ERROR("[graph_compute] op %s node \"%s\", tensor \"%s\": %s\n",
+                    op < GGML_OP_COUNT ? ggml_op_name(node->op) : "unknown", node->name, tensor->name, reason);
+                return false;
+            };
+            const bool resident_available = weights.ready && device == weights.device;
+            const auto readonly_op = node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW ||
+                node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE;
+            if (uses_resident_storage(node)) {
+                if (!resident_available) return reject(node, "resident storage is unavailable on this device");
+                if (!readonly_op) return reject(node, "resident output must be read-only");
+            }
+            for (int source = 0; source < GGML_MAX_SRC; ++source) {
+                const auto * input_tensor = node->src[source];
+                if (!uses_resident_storage(input_tensor)) continue;
+                if (!resident_available) return reject(input_tensor, "resident storage is unavailable on this device");
+                switch (node->op) {
+                    case GGML_OP_NONE:
+                    case GGML_OP_VIEW:
+                    case GGML_OP_RESHAPE:
+                    case GGML_OP_PERMUTE:
+                    case GGML_OP_TRANSPOSE:
+                    case GGML_OP_MUL_MAT:
+                    case GGML_OP_MUL_MAT_ID:
+                    case GGML_OP_MUL:
+                    case GGML_OP_ADD:
+                    case GGML_OP_RMS_NORM:
+                    case GGML_OP_GET_ROWS:
+                    case GGML_OP_CONT:
+                    case GGML_OP_SCALE:
+                        break;
+                    case GGML_OP_DUP:
+                        // DUP reads src[0]. Its output was checked above.
+                        if (source == 0) break;
+                        [[fallthrough]];
+                    default:
+                        return reject(input_tensor, "resident input role is not allowed");
+                }
+            }
+        }
         if (graph->nodes[i] != nullptr) {
             const size_t hash_pos = ggml_hash_insert(&graph->visited_hash_set, graph->nodes[i]);
             graph->use_counts[hash_pos] = tensor_ptrs.at(id)->use_count;
@@ -2005,7 +2521,9 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     const auto compute_start = profile_window ? profile_clock::now() : profile_clock::time_point{};
     ggml_status status = ggml_backend_graph_compute(backends[device], graph);
     profile_append(device, graph, false, status, profile_start, compute_start);
-    GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
+    if (status != GGML_STATUS_SUCCESS) {
+        return false;
+    }
     stored_graphs[device].graph = graph;
     return true;
 }
@@ -2024,8 +2542,42 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
     const auto compute_start = profile_window ? profile_clock::now() : profile_clock::time_point{};
     ggml_status status = ggml_backend_graph_compute(backends[device], graph);
     profile_append(device, graph, true, status, profile_start, compute_start);
-    GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
-    return true;
+    return status == GGML_STATUS_SUCCESS;
+}
+
+bool rpc_server::graph_cache_store(const std::vector<uint8_t> & input) {
+    if (input.size() < sizeof(graph_cache_key) + sizeof(uint32_t) ||
+        input.size() > sizeof(graph_cache_key) + graph_cache_max_wire) {
+        return false;
+    }
+    graph_cache_key key;
+    uint32_t wire_device;
+    memcpy(&key, input.data(), sizeof(key));
+    memcpy(&wire_device, input.data() + sizeof(key), sizeof(wire_device));
+    if (key.slot >= graph_cache.size() || key.device >= backends.size() || key.device != wire_device) {
+        return false;
+    }
+    auto & entry = graph_cache[key.slot];
+    entry.device = key.device;
+    std::swap(stored_graphs[key.device], entry.state);
+    const std::vector<uint8_t> graph(input.begin() + sizeof(key), input.end());
+    const bool ok = graph_compute(graph);
+    std::swap(stored_graphs[key.device], entry.state);
+    return ok;
+}
+
+bool rpc_server::graph_cache_run(const graph_cache_key & key) {
+    if (key.slot >= graph_cache.size() || key.device >= backends.size()) {
+        return false;
+    }
+    auto & entry = graph_cache[key.slot];
+    if (entry.device != key.device || !entry.state.graph) {
+        return false;
+    }
+    std::swap(stored_graphs[key.device], entry.state);
+    const bool ok = graph_recompute({key.device});
+    std::swap(stored_graphs[key.device], entry.state);
+    return ok;
 }
 
 bool rpc_server::get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response) {
@@ -2046,14 +2598,15 @@ rpc_server::~rpc_server() {
     if (timing_backend) {
         timing_finish_fn(timing_backend, nullptr, 0);
     }
+    release_weights();
     for (auto buffer : buffers) {
         ggml_backend_buffer_free(buffer);
     }
 }
 
 static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const char * cache_dir,
-                             socket_ptr sock) {
-    rpc_server server(backends, cache_dir);
+                             rpc_resident_weights & weights, socket_ptr sock) {
+    rpc_server server(backends, cache_dir, weights);
     uint8_t cmd;
     if (!sock->recv_data(&cmd, 1)) {
         return;
@@ -2264,6 +2817,15 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 }
                 break;
             }
+            case RPC_CMD_GET_TENSOR_BATCH: {
+                std::vector<uint8_t> input, response;
+                if (!recv_msg(sock, input, readback_max_items * sizeof(rpc_msg_get_tensor_req)) ||
+                    !server.get_tensor_batch(input, response) ||
+                    !send_msg(sock, response.data(), response.size())) {
+                    return;
+                }
+                break;
+            }
             case RPC_CMD_COPY_TENSOR: {
                 rpc_msg_copy_tensor_req request;
                 if (!recv_msg(sock, &request, sizeof(request))) {
@@ -2274,6 +2836,21 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     return;
                 }
                 if (!send_msg(sock, &response, sizeof(response))) {
+                    return;
+                }
+                break;
+            }
+            case RPC_CMD_GRAPH_CACHE_STORE: {
+                std::vector<uint8_t> input;
+                if (!recv_msg(sock, input, sizeof(graph_cache_key) + graph_cache_max_wire) ||
+                    !server.graph_cache_store(input)) {
+                    return;
+                }
+                break;
+            }
+            case RPC_CMD_GRAPH_CACHE_RUN: {
+                graph_cache_key key;
+                if (!recv_msg(sock, &key, sizeof(key)) || !server.graph_cache_run(key)) {
                     return;
                 }
                 break;
@@ -2335,6 +2912,21 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 std::vector<uint8_t> response;
                 if (!recv_msg(sock, &request, sizeof(request)) || !server.timing_finish(request, response) ||
                     !send_msg(sock, response.data(), response.size())) return;
+                break;
+            }
+            case RPC_CMD_ACQUIRE_WEIGHTS: {
+                std::vector<uint8_t> input, output;
+                const size_t limit = sizeof(rpc_weights_req) + max_resident_tensors * sizeof(rpc_weight_tensor);
+                if (!recv_msg(sock, input, limit) || !server.acquire_weights(input, output) ||
+                        !send_msg(sock, output.data(), output.size())) return;
+                break;
+            }
+            case RPC_CMD_PUBLISH_WEIGHTS: {
+                rpc_msg_free_buffer_req request;
+                rpc_publish_weights_rsp response{};
+                if (!recv_msg(sock, &request, sizeof(request)) ||
+                        !server.publish_weights(request.remote_ptr, response) ||
+                        !send_msg(sock, &response, sizeof(response))) return;
                 break;
             }
             default: {
@@ -2400,6 +2992,19 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
         fprintf(stderr, "Failed to create server socket\n");
         return;
     }
+    size_t weight_limit = 0;
+    if (const char * limit = std::getenv("GGML_RPC_RESIDENT_WEIGHT_BYTES")) {
+        const auto * end = limit + strlen(limit);
+        const auto parsed = std::from_chars(limit, end, weight_limit);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) {
+            fprintf(stderr, "Invalid GGML_RPC_RESIDENT_WEIGHT_BYTES\n");
+            rpc_transport_shutdown();
+            for (auto backend : backends) ggml_backend_free(backend);
+            return;
+        }
+    }
+    rpc_resident_weights weights(weight_limit);
+    printf("  resident weights: %zu bytes (0 disables)\n", weight_limit);
     while (true) {
         auto client_socket = server_socket->accept();
         if (client_socket == nullptr) {
@@ -2408,10 +3013,11 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
         }
         printf("Accepted client connection\n");
         fflush(stdout);
-        rpc_serve_client(backends, cache_dir, client_socket);
+        rpc_serve_client(backends, cache_dir, weights, client_socket);
         printf("Client connection closed\n");
         fflush(stdout);
     }
+    weights.discard();
     rpc_transport_shutdown();
     for (auto backend : backends) {
         ggml_backend_free(backend);
@@ -2552,6 +3158,11 @@ static ggml_backend_dev_t ggml_backend_rpc_reg_get_device(ggml_backend_reg_t reg
     }
 }
 
+static bool rpc_has_optimized_transport(ggml_backend_t backend) {
+    const auto * ctx = static_cast<const ggml_backend_rpc_context *>(backend->context);
+    return ctx->dispatcher->supports_batch_readback() && ctx->dispatcher->supports_graph_cache();
+}
+
 static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (std::strcmp(name, "ggml_backend_rpc_add_server") == 0) {
         return (void *)ggml_backend_rpc_add_server;
@@ -2559,6 +3170,8 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
     if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
         return (void *)ggml_backend_rpc_start_server;
     }
+    if (std::strcmp(name, "ggml_backend_rpc_has_optimized_transport") == 0) return (void *) rpc_has_optimized_transport;
+    if (std::strcmp(name, "ggml_backend_rpc_copy_batch") == 0) return (void *) rpc_copy_batch;
     if (std::strcmp(name, "ggml_backend_timing_begin_v1") == 0) return (void *) rpc_timing_begin;
     if (std::strcmp(name, "ggml_backend_timing_finish_v1") == 0) return (void *) rpc_timing_finish;
     return NULL;

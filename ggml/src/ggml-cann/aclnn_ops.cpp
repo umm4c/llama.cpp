@@ -2332,9 +2332,7 @@ static void ggml_cann_mat_mul_fp(ggml_backend_cann_context & ctx, ggml_tensor * 
                                         bcast_weight_nb[3], bcast_weight_nb[4], bcast_weight_nb[5] };
     acl_tensor_ptr acl_weight_tensor;
 
-    // Only check env once.
-    static bool weight_to_nz = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
-    if (weight_to_nz && weight->type != GGML_TYPE_BF16 && is_matmul_weight(weight)) {
+    if (ggml_cann_f16_nz_eligible(weight)) {
         acl_weight_tensor = ggml_cann_create_tensor(weight, transpose_ne, transpose_nb, n_dims, ACL_FORMAT_FRACTAL_NZ);
     } else {
         acl_weight_tensor = ggml_cann_create_tensor(weight, transpose_ne, transpose_nb, n_dims, ACL_FORMAT_ND);
@@ -2487,7 +2485,7 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
 
     // aclnn
     int64_t              max_elem_size = 65535;
-    int64_t              split_size    = (src0->ne[1] / max_elem_size) + 1;
+    int64_t              split_size    = src0->ne[1] / max_elem_size + (src0->ne[1] % max_elem_size != 0);
     ggml_cann_pool_alloc workspace_allocator(ctx.pool());
     for (int64_t n1 = 0; n1 < src1->ne[3]; n1++) {
         for (int64_t c1 = 0; c1 < src1->ne[2]; c1++) {
@@ -2538,8 +2536,7 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
             // other splits
             for (int64_t split = 1; split < split_size; split++) {
                 weight_ne_offset += weight_elem_size * weight_ne[0] * weight_ne[1];
-                weight_ne[0] =
-                    max_elem_size * (split + 1) > src0->ne[1] ? src0->ne[1] - (max_elem_size * split) : max_elem_size;
+                weight_ne[0] = std::min(max_elem_size, src0->ne[1] - max_elem_size * split);
                 scale_ne_offset += scale_elem_size * scale_ne[0] * scale_ne[1];
                 scale_ne[0] = weight_ne[0];
                 output_ne_offset += output_elem_size * output_ne[0] * output_ne[1];
@@ -3012,20 +3009,17 @@ static void aclnn_rope_cache_init(ggml_backend_cann_context & ctx,
     aclnn_mul(ctx, acl_position_tensor.get(), acl_theta_scale_tensor.get(), acl_theta_tensor.get());
 
     // Step5: calculate sin cos.
-    // init sin_repeat && cos_repeat, only to accelerate first layer on each device
-    if (position_length > ctx.current_rope_cache().position_length) {
-        ctx.current_rope_cache().position_length = position_length;
-        if (ctx.current_rope_cache().sin_cache != nullptr) {
-            ACL_CHECK(aclrtFree(ctx.current_rope_cache().sin_cache));
+    // The last shape is a cache key, not the capacity of the coefficient buffers.
+    auto & rope_cache = ctx.current_rope_cache();
+    const size_t sincos_bytes = size_t(theta_length) * 2 * sizeof(float);
+    if (sincos_bytes > rope_cache.sincos_capacity) {
+        if (rope_cache.sin_cache != nullptr) {
+            ACL_CHECK(aclrtFree(rope_cache.sin_cache));
+            ACL_CHECK(aclrtFree(rope_cache.cos_cache));
         }
-        if (ctx.current_rope_cache().cos_cache != nullptr) {
-            ACL_CHECK(aclrtFree(ctx.current_rope_cache().cos_cache));
-        }
-        int64_t repeat_theta_length = theta_scale_length * position_length * 2;
-        ACL_CHECK(
-            aclrtMalloc(&ctx.current_rope_cache().sin_cache, repeat_theta_length * sizeof(float), ACL_MEM_MALLOC_HUGE_FIRST));
-        ACL_CHECK(
-            aclrtMalloc(&ctx.current_rope_cache().cos_cache, repeat_theta_length * sizeof(float), ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMalloc(&rope_cache.sin_cache, sincos_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMalloc(&rope_cache.cos_cache, sincos_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        rope_cache.sincos_capacity = sincos_bytes;
     }
 
     // sin/cos
