@@ -39,6 +39,11 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+struct llama_memory_snapshot {
+    llama_memory_buffers buffers;
+    std::vector<ggml_tensor *> slices;
+};
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -72,6 +77,15 @@ struct llama_context {
     uint32_t n_threads_batch() const;
 
     llama_memory_t get_memory() const;
+
+    // Change KV backing storage between decode calls. The target must be in this context's scheduler.
+    bool set_layer_kv_owner(int32_t il, ggml_backend_dev_t device, size_t & bytes_copied);
+    ggml_backend_dev_t get_layer_kv_owner(int32_t il) const;
+    ggml_backend_dev_t get_layer_kv_home(int32_t il) const;
+    void flush_layer_kv_updates();
+
+    enum class decode_failure { none, allocation, execution_rolled_back };
+    decode_failure last_decode_failure() const { return decode_failure_status; }
 
     // return true if the memory was updated
     bool memory_update(bool optimize);
@@ -226,6 +240,10 @@ struct llama_context {
             int64_t                          t_loop_start);
 
 private:
+    llm_graph_result * process_ubatch_graph(
+            const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx,
+            ggml_status & ret, bool & compute_started);
+
     //
     // output
     //
@@ -382,12 +400,14 @@ private:
     ggml_backend_buffer_ptr buf_output;
 
     // keep copies of the per-sequence memory on the device
-    std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+    std::map<llama_seq_id, llama_memory_snapshot> mem_storage;
 
     bool has_evaluated_once = false;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
+    bool decoding = false;
+    decode_failure decode_failure_status = decode_failure::none;
 
     // perf
     mutable int64_t t_start_us  = 0;

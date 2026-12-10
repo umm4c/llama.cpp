@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -793,6 +794,33 @@ llama_memory_t llama_context::get_memory() const {
     return memory.get();
 }
 
+bool llama_context::set_layer_kv_owner(int32_t il, ggml_backend_dev_t device, size_t & bytes_copied) {
+    bytes_copied = 0;
+    auto * kv = dynamic_cast<llama_kv_cache *>(memory.get());
+    try {
+        return !decoding && kv && kv->set_layer_owner(*this, il, device, bytes_copied);
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+
+ggml_backend_dev_t llama_context::get_layer_kv_owner(int32_t il) const {
+    const auto * kv = dynamic_cast<const llama_kv_cache *>(memory.get());
+    return kv ? kv->get_layer_owner(il) : nullptr;
+}
+
+ggml_backend_dev_t llama_context::get_layer_kv_home(int32_t il) const {
+    const auto * kv = dynamic_cast<const llama_kv_cache *>(memory.get());
+    return kv ? kv->get_layer_home(il) : nullptr;
+}
+
+void llama_context::flush_layer_kv_updates() {
+    if (const auto * kv = dynamic_cast<const llama_kv_cache *>(memory.get()); kv && kv->has_layer_residency()) {
+        memory_update(false);
+        synchronize();
+    }
+}
+
 bool llama_context::memory_update(bool optimize) {
     if (!memory) {
         return false;
@@ -824,7 +852,7 @@ bool llama_context::memory_update(bool optimize) {
         gf_res_prev->reset();
 
         if (!mctx->apply()) {
-            LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+            throw std::runtime_error("failed to apply memory update");
         }
     }
 
@@ -1336,6 +1364,51 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    auto * kv = dynamic_cast<llama_kv_cache_context *>(mctx);
+    const bool checkpoint = kv && kv->begin_ubatch();
+    bool compute_started = false;
+
+    llm_graph_result * result = nullptr;
+    try {
+        result = process_ubatch_graph(ubatch, gtype, mctx, ret, compute_started);
+    } catch (const std::bad_alloc &) {
+        ret = GGML_STATUS_ALLOC_FAILED;
+    } catch (const std::exception & error) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
+        ret = GGML_STATUS_FAILED;
+    }
+
+    if (result) {
+        if (checkpoint) {
+            kv->finish_ubatch(true, true);
+        }
+        return result;
+    }
+
+    ggml_backend_sched_synchronize(sched.get());
+    if (checkpoint) {
+        kv->finish_ubatch(false, compute_started);
+    }
+    ggml_backend_sched_reset(sched.get());
+    gf_res_prev->reset();
+
+    if (compute_started) {
+        // A late allocation error can arrive after earlier graph splits wrote KV.
+        if (ret == GGML_STATUS_ALLOC_FAILED) {
+            ret = GGML_STATUS_FAILED;
+        }
+        if (checkpoint && ret == GGML_STATUS_FAILED) {
+            decode_failure_status = decode_failure::execution_rolled_back;
+        }
+    } else if (ret == GGML_STATUS_ALLOC_FAILED) {
+        decode_failure_status = decode_failure::allocation;
+    }
+    return nullptr;
+}
+
+llm_graph_result * llama_context::process_ubatch_graph(
+        const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx,
+        ggml_status & ret, bool & compute_started) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1395,6 +1468,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    compute_started = true;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
@@ -1646,6 +1720,14 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+    GGML_ASSERT(!decoding);
+    decoding = true;
+    struct decode_scope {
+        bool & active;
+        ~decode_scope() { active = false; }
+    } scope{decoding};
+    decode_failure_status = decode_failure::none;
+
     // MTP hook batches carry both token (next-token id) and embd (h_nextn row),
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
@@ -1746,7 +1828,12 @@ int llama_context::decode(const llama_batch & batch_inp) {
     bool did_optimize = false;
 
     // handle any pending shifts/copies
-    memory_update(false);
+    try {
+        memory_update(false);
+    } catch (const std::exception & error) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
+        return -3;
+    }
 
     llama_memory_context_ptr mctx;
 
@@ -1834,26 +1921,33 @@ int llama_context::decode(const llama_batch & batch_inp) {
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
-            // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
-            llama_pos pos_min[LLAMA_MAX_SEQ];
-            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
-                pos_min[s] = std::numeric_limits<llama_pos>::max();
+            if (n_tokens_prev != 0) {
+                decode_failure_status = decode_failure::none;
             }
 
-            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                const auto & seq_id = ubatch.seq_id[i][0];
-
-                pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
-            }
-
-            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
-                if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
-                    continue;
+            const auto * kv = dynamic_cast<const llama_kv_cache *>(memory.get());
+            if (!kv || !kv->supports_ubatch_rollback()) {
+                // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+                llama_pos pos_min[LLAMA_MAX_SEQ];
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    pos_min[s] = std::numeric_limits<llama_pos>::max();
                 }
 
-                LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    const auto & seq_id = ubatch.seq_id[i][0];
 
-                memory->seq_rm(s, pos_min[s], -1);
+                    pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                }
+
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
+                        continue;
+                    }
+
+                    LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+
+                    memory->seq_rm(s, pos_min[s], -1);
+                }
             }
 
             switch (status) {
@@ -2477,6 +2571,7 @@ llm_graph_params llama_context::graph_params(
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const {
+    const auto * kv = dynamic_cast<const llama_kv_cache *>(memory.get());
     return {
         /*.arch        =*/ model.arch,
         /*.hparams     =*/ model.hparams,
@@ -2493,6 +2588,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.kv_owner_generation =*/ kv ? kv->get_owner_generation() : 0,
     };
 }
 
@@ -2739,10 +2835,11 @@ private:
 
 class llama_io_write_device : public llama_io_write_i {
 public:
-    llama_io_write_device(uint8_t * p, size_t len, llama_memory_buffers & mbufs) : ptr(p), buf_size(len), mbufs(mbufs)  {
+    llama_io_write_device(uint8_t * p, size_t len, llama_memory_snapshot & snapshot) : ptr(p), buf_size(len), snapshot(snapshot) {
     }
 
-    ~llama_io_write_device() {
+    void commit() {
+        snapshot.slices.clear();
         llama_memory_buffers mbufs_new;
 
         for (const auto & winfo : winfos) {
@@ -2760,6 +2857,9 @@ public:
             };
 
             mbuf.ctx.reset(ggml_init(params));
+            if (!mbuf.ctx) {
+                throw std::runtime_error("failed to allocate device state descriptors");
+            }
 
             mbuf.org.reserve(mbuf.n_tensors);
             mbuf.cpy.reserve(mbuf.n_tensors);
@@ -2768,7 +2868,7 @@ public:
         for (const auto & winfo : winfos) {
             auto * buft = ggml_backend_buffer_get_type(winfo.tensor->buffer);
 
-            const int64_t n = winfo.size/ggml_element_size(winfo.tensor);
+            const int64_t n = winfo.size / ggml_type_size(winfo.tensor->type) * ggml_blck_size(winfo.tensor->type);
 
             auto & mbuf = mbufs_new[buft];
 
@@ -2777,7 +2877,7 @@ public:
         }
 
         for (auto & [buft, mbuf] : mbufs_new) {
-            auto & mbuf_cur = mbufs[buft];
+            auto & mbuf_cur = snapshot.buffers[buft];
 
             bool need_alloc = false;
 
@@ -2803,35 +2903,30 @@ public:
             }
 
             if (need_alloc) {
-                if (!mbuf_cur.buf || mbuf_cur.total_size != mbuf.total_size) {
-                    mbuf_cur = std::move(mbuf);
-
-                    mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
-
-                    LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
-                } else {
-                    //LLAMA_LOG_INFO("%s: reallocating tensors in '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
-
-                    // save the old buffer and allocate the new tensors in it
-                    auto buf = std::move(mbuf_cur.buf);
-
-                    mbuf_cur = std::move(mbuf);
-
-                    ggml_tallocr talloc = ggml_tallocr_new(buf.get());
-
-                    for (size_t i = 0; i < mbuf_cur.org.size(); ++i) {
-                        ggml_backend_view_init(mbuf_cur.org[i]);
-                        ggml_tallocr_alloc(&talloc, mbuf_cur.cpy[i]);
-                    }
-
-                    mbuf_cur.buf = std::move(buf);
+                mbuf.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf.ctx.get(), buft));
+                if (!mbuf.buf) {
+                    throw std::runtime_error("failed to allocate device state storage");
                 }
+                mbuf_cur = std::move(mbuf);
+                LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__,
+                               ggml_backend_buft_name(buft), mbuf_cur.total_size / (1024.0 * 1024.0));
             }
-
             for (size_t i = 0; i < mbuf_cur.org.size(); ++i) {
                 ggml_backend_tensor_copy(mbuf_cur.org[i], mbuf_cur.cpy[i]);
             }
         }
+
+        for (auto it = snapshot.buffers.begin(); it != snapshot.buffers.end();) {
+            it = mbufs_new.count(it->first) ? std::next(it) : snapshot.buffers.erase(it);
+        }
+        std::map<ggml_backend_buffer_type_t, size_t> indices;
+        std::vector<ggml_tensor *> slices;
+        slices.reserve(winfos.size());
+        for (const auto & winfo : winfos) {
+            auto * buft = ggml_backend_buffer_get_type(winfo.tensor->buffer);
+            slices.push_back(snapshot.buffers.at(buft).cpy[indices[buft]++]);
+        }
+        snapshot.slices = std::move(slices);
     }
 
     void write(const void * src, size_t size) override {
@@ -2866,142 +2961,61 @@ private:
     };
     std::vector<write_info> winfos;
 
-    llama_memory_buffers & mbufs;
+    llama_memory_snapshot & snapshot;
 };
 
 class llama_io_read_device : public llama_io_read_i {
 public:
-    llama_io_read_device(const uint8_t * p, size_t len, const llama_memory_buffers & mbufs) : ptr(p), buf_size(len), mbufs(mbufs) {
+    llama_io_read_device(const uint8_t * p, size_t len, const llama_memory_snapshot & snapshot)
+        : ptr(p), buf_size(len), snapshot(snapshot) {
     }
 
-    ~llama_io_read_device() {
-        llama_memory_buffers mbufs_new;
-
-        for (const auto & rinfo : rinfos) {
-            auto * buft = ggml_backend_buffer_get_type(rinfo.tensor->buffer);
-
-            mbufs_new[buft].n_tensors++;
-            mbufs_new[buft].total_size += rinfo.size;
+    void commit() {
+        size_t src_size = 0;
+        size_t dst_size = 0;
+        for (const auto * slice : snapshot.slices) {
+            src_size += ggml_nbytes(slice);
+        }
+        for (const auto & info : rinfos) {
+            dst_size += info.size;
+        }
+        if (buf_size != 0 || src_size != dst_size) {
+            throw std::runtime_error("device state buffer mismatch");
+        }
+        if (rinfos.empty()) {
+            return;
         }
 
-        for (auto & [buft, mbuf] : mbufs_new) {
-            ggml_init_params params = {
-                /*.mem_size   =*/ mbuf.n_tensors*ggml_tensor_overhead(),
-                /*.mem_buffer =*/ NULL,
-                /*.no_alloc   =*/ true,
-            };
-
-            mbuf.ctx.reset(ggml_init(params));
-
-            mbuf.org.reserve(mbuf.n_tensors);
+        ggml_context_ptr views(ggml_init({rinfos.size() * ggml_tensor_overhead(), nullptr, true}));
+        if (!views) {
+            throw std::runtime_error("failed to allocate device state views");
         }
-
-        for (const auto & rinfo : rinfos) {
-            auto * buft = ggml_backend_buffer_get_type(rinfo.tensor->buffer);
-
-            const int64_t n = rinfo.size/ggml_element_size(rinfo.tensor);
-
-            auto & mbuf = mbufs_new[buft];
-
-            mbuf.org.push_back(ggml_view_1d(mbuf.ctx.get(), rinfo.tensor, n, rinfo.offset));
-
-            ggml_backend_view_init(mbuf.org.back());
+        std::vector<uint8_t> staging;
+        size_t source_index = 0;
+        size_t source_offset = 0;
+        for (const auto & dst : rinfos) {
+            size_t dst_offset = 0;
+            while (dst_offset < dst.size) {
+                auto * src = snapshot.slices[source_index];
+                const size_t src_bytes = ggml_nbytes(src);
+                const size_t count = std::min(src_bytes - source_offset, dst.size - dst_offset);
+                if (source_offset == 0 && dst_offset == 0 && src_bytes == dst.size && src->type == dst.tensor->type) {
+                    auto * view = ggml_view_1d(views.get(), dst.tensor, src->ne[0], dst.offset);
+                    ggml_backend_view_init(view);
+                    ggml_backend_tensor_copy(src, view);
+                } else if (count != 0) {
+                    staging.resize(count);
+                    ggml_backend_tensor_get(src, staging.data(), source_offset, count);
+                    ggml_backend_tensor_set(dst.tensor, staging.data(), dst.offset + dst_offset, count);
+                }
+                dst_offset += count;
+                source_offset += count;
+                if (source_offset == src_bytes) {
+                    ++source_index;
+                    source_offset = 0;
+                }
+            }
         }
-
-        for (auto & [buft, mbuf] : mbufs_new) {
-            const auto & mbuf_cur = mbufs.at(buft);
-
-            if (!mbuf_cur.buf || mbuf_cur.total_size != mbuf.total_size) {
-                GGML_ABORT("%s: memory buffer mismatch\n", __func__);
-            }
-
-            if (mbuf_cur.n_tensors == mbuf.n_tensors) {
-                // an equal tensor count does not imply the same chunking, e.g. save ranges [2,1] vs restore runs [1,2]
-                bool same_chunking = true;
-                for (size_t i = 0; i < mbuf_cur.org.size(); ++i) {
-                    if (ggml_nbytes(mbuf_cur.cpy[i]) != ggml_nbytes(mbuf.org[i])) {
-                        same_chunking = false;
-                        break;
-                    }
-                }
-
-                if (same_chunking) {
-                    // same chunking: copy 1:1 by index
-                    for (size_t i = 0; i < mbuf_cur.org.size(); ++i) {
-                        ggml_backend_tensor_copy(mbuf_cur.cpy[i], mbuf.org[i]);
-                    }
-                    continue;
-                }
-            }
-
-            // different chunking: copy the write-side data (mbuf_cur.cpy) into the read-side targets (mbuf.org)
-            // with a byte cursor. Write and read enumerate the same logical data in the same order but may chunk
-            // it differently (even with an equal number of tensors), so copy across tensor boundaries rather than
-            // 1:1 by index.
-            const size_t total = mbuf_cur.total_size;
-
-            ggml_init_params params_scratch = {
-                /*.mem_size   =*/ 2*(mbuf_cur.cpy.size() + mbuf.org.size())*ggml_tensor_overhead(),
-                /*.mem_buffer =*/ NULL,
-                /*.no_alloc   =*/ true,
-            };
-            ggml_context * ctx_scratch = ggml_init(params_scratch);
-
-            size_t src_pos  = 0;
-            size_t dst_pos  = 0;
-            size_t src_j    = 0;
-            size_t dst_i    = 0;
-            size_t src_base = 0;
-            size_t dst_base = 0;
-
-            while (src_pos < total) {
-                const auto & src_t = mbuf_cur.cpy[src_j];
-                const auto & dst_t = mbuf.org[dst_i];
-
-                const size_t src_size = ggml_nbytes(src_t);
-                const size_t dst_size = ggml_nbytes(dst_t);
-
-                const size_t src_off  = src_pos - src_base;
-                const size_t dst_off  = dst_pos - dst_base;
-
-                const size_t n_copy = std::min(src_size - src_off, dst_size - dst_off);
-
-                const size_t   el   = ggml_element_size(src_t);
-                const int64_t n_el = (int64_t) (n_copy / el);
-
-                auto * src_v = ggml_view_1d(ctx_scratch, src_t, n_el, src_off);
-                ggml_backend_view_init(src_v);
-                auto * dst_v = ggml_view_1d(ctx_scratch, dst_t, n_el, dst_off);
-                ggml_backend_view_init(dst_v);
-
-                ggml_backend_tensor_copy(src_v, dst_v);
-
-                src_pos += n_copy;
-                dst_pos += n_copy;
-
-                if (src_pos - src_base == src_size) {
-                    src_base = src_pos;
-                    ++src_j;
-                }
-                if (dst_pos - dst_base == dst_size) {
-                    dst_base = dst_pos;
-                    ++dst_i;
-                }
-            }
-
-            GGML_ASSERT(src_pos == total && dst_pos == total);
-            // any tensors left unvisited hold no data
-            for (size_t i = src_j; i < mbuf_cur.cpy.size(); ++i) {
-                GGML_ASSERT(ggml_nbytes(mbuf_cur.cpy[i]) == 0);
-            }
-            for (size_t i = dst_i; i < mbuf.org.size(); ++i) {
-                GGML_ASSERT(ggml_nbytes(mbuf.org[i]) == 0);
-            }
-
-            ggml_free(ctx_scratch);
-        }
-
-        GGML_ASSERT(buf_size == 0);
     }
 
     void read(void * dst, size_t size) override {
@@ -3036,7 +3050,7 @@ private:
     };
     std::vector<read_info> rinfos;
 
-    const llama_memory_buffers & mbufs;
+    const llama_memory_snapshot & snapshot;
 };
 
 size_t llama_context::state_get_size() {
@@ -3096,7 +3110,11 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         io->write(&io_magic, sizeof(io_magic));
         io->write(&seq_id, sizeof(seq_id));
 
-        return state_seq_write_data(*io, seq_id, flags);
+        const auto written = state_seq_write_data(*io, seq_id, flags);
+        if (auto * device_io = dynamic_cast<llama_io_write_device *>(io.get())) {
+            device_io->commit();
+        }
+        return written;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
@@ -3135,8 +3153,15 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
         llama_seq_id seq_id_read;
         io->read(&seq_id_read, sizeof(seq_id_read));
 
-        return state_seq_read_data(*io, seq_id, flags);
+        const auto restored = state_seq_read_data(*io, seq_id, flags);
+        if (auto * device_io = dynamic_cast<llama_io_read_device *>(io.get())) {
+            device_io->commit();
+        }
+        return restored;
     } catch (const std::exception & err) {
+        if (memory && (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
+            memory->seq_rm(seq_id, -1, -1);
+        }
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         return 0;
     }
@@ -3290,6 +3315,7 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 
     if (memory != nullptr) {
         LLAMA_LOG_DEBUG("%s: - writing memory module\n", __func__);
+        flush_layer_kv_updates();
         memory->state_write(io);
     }
 
@@ -3324,6 +3350,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        flush_layer_kv_updates();
         memory->state_write(io, seq_id, flags);
     }
 

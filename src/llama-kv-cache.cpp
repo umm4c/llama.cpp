@@ -14,6 +14,7 @@
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -43,6 +44,8 @@ bool llama_kv_cache::import_prefix(llama_context * lctx, llama_seq_id seq_id,
         }
     }
     lctx->synchronize();
+    apply_stream_copies(sc_info);
+    sc_info = {};
     llama_batch_allocr balloc(1);
     auto batch = balloc.ubatch_reserve(count, 1);
     batch.seq_id_unq[0] = seq_id;
@@ -83,10 +86,15 @@ bool llama_kv_cache::import_prefix(llama_context * lctx, llama_seq_id seq_id,
         backends.push_back(ggml_backend_sched_get_backend(context_sched, i));
     }
     ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends.data(), nullptr, backends.size(), nodes, false, true));
-    if (!sched || !ggml_backend_sched_alloc_graph(sched.get(), graph) ||
-        ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) return false;
-    ggml_backend_sched_synchronize(sched.get());
+    if (!sched || !ggml_backend_sched_alloc_graph(sched.get(), graph)) {
+        return false;
+    }
+    if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) {
+        zero_rows(slots);
+        return false;
+    }
     apply_ubatch(slots, batch);
+    mark_written(slots);
     return true;
 }
 
@@ -162,6 +170,9 @@ llama_kv_cache::llama_kv_cache(
     // follows the source allocation: a fitted target can be smaller than the
     // draft default and oversized views would overflow the source tensors
     if (other) {
+        if (other->has_layer_residency()) {
+            throw std::runtime_error("cannot share a cache with layer residency enabled");
+        }
         const uint32_t size_other = other->get_size();
         if (kv_size != size_other) {
             LLAMA_LOG_WARN("%s: kv_size = %u overridden to %u to match the shared source cache\n", __func__, kv_size, size_other);
@@ -176,7 +187,8 @@ llama_kv_cache::llama_kv_cache(
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
-            return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
+            const int cmp = strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs));
+            return cmp != 0 ? cmp < 0 : std::less<ggml_backend_buffer_type_t>{}(lhs, rhs);
         }
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
@@ -256,8 +268,7 @@ llama_kv_cache::llama_kv_cache(
 
                 map_layer_ids[il] = layers.size();
 
-                layers.push_back(layer_share);
-                layers.back().il = il;
+                layers.push_back({ layer_share, il, layer_share.owner, layer_share.home, {} });
 
                 continue;
             }
@@ -318,7 +329,11 @@ llama_kv_cache::llama_kv_cache(
 
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, k_stream, v_stream, });
+        auto * device = ggml_backend_buft_get_device(buft);
+        if (!device && ggml_backend_buft_is_host(buft)) {
+            device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        }
+        layers.push_back({ { k, v, std::move(k_stream), std::move(v_stream) }, il, device, device, {} });
     }
 
     if (reuse) {
@@ -439,6 +454,10 @@ llama_kv_cache::llama_kv_cache(
 }
 
 void llama_kv_cache::clear(bool data) {
+    if (data && residency_ctx) {
+        residency_ctx->synchronize();
+    }
+    sc_info = {};
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -447,6 +466,14 @@ void llama_kv_cache::clear(bool data) {
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
+        }
+    }
+    for (auto & layer : layers) {
+        for (auto & replica : layer.replicas) {
+            std::fill(replica.stale.begin(), replica.stale.end(), false);
+            if (data && replica.buffer) {
+                ggml_backend_buffer_clear(replica.buffer.get(), 0);
+            }
         }
     }
 }
@@ -768,6 +795,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
         }
     }
 
+    for (const auto & layer : layers) {
+        for (const auto & replica : layer.replicas) {
+            if (replica.buffer) {
+                auto * buf = replica.buffer.get();
+                ret[ggml_backend_buffer_get_type(buf)] += ggml_backend_buffer_get_size(buf);
+            }
+        }
+    }
     return ret;
 }
 
@@ -817,7 +852,7 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 
     bool do_shift = get_has_shift();
 
-    return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
+    return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::exchange(sc_info, {}));
 }
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
@@ -886,45 +921,32 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     return res;
 }
 
+void llama_kv_cache::apply_stream_copies(const stream_copy_info & copies) {
+    for (size_t i = 0; i < copies.ssrc.size(); ++i) {
+        const auto src = copies.ssrc[i];
+        const auto dst = copies.sdst[i];
+        GGML_ASSERT(src < n_stream && dst < n_stream && src != dst);
+        for (const auto & layer : layers) {
+            ggml_backend_tensor_copy(layer.k_stream[src], layer.k_stream[dst]);
+            if (layer.v_stream[src]) {
+                ggml_backend_tensor_copy(layer.v_stream[src], layer.v_stream[dst]);
+            }
+        }
+        mark_stream_written(dst);
+    }
+}
+
 bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;
     }
 
-    bool updated = false;
-
     auto * sched = lctx->get_sched();
-
-    if (!sc_info.empty()) {
-        assert(n_stream > 1 && "stream copy should never happen with a single stream");
-
-        llama_synchronize(lctx);
-
-        const size_t n_copy = sc_info.ssrc.size();
-
-        for (size_t i = 0; i < n_copy; ++i) {
-            const auto ssrc = sc_info.ssrc[i];
-            const auto sdst = sc_info.sdst[i];
-
-            assert(ssrc < n_stream);
-            assert(sdst < n_stream);
-
-            LLAMA_LOG_DEBUG("%s: copying KV buffer: stream %d to stream %d\n", __func__, ssrc, sdst);
-
-            assert(ssrc != sdst);
-
-            for (uint32_t il = 0; il < layers.size(); ++il) {
-                const auto & layer = layers[il];
-
-                ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
-
-                if (layer.v_stream[ssrc]) {
-                    ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
-                }
-            }
-        }
+    if (!sc_info.empty() || (do_shift && residency_ctx)) {
+        lctx->synchronize();
     }
+    apply_stream_copies(sc_info);
 
     if (do_shift) {
         if (!get_can_shift()) {
@@ -933,38 +955,77 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
         LLAMA_LOG_DEBUG("%s: applying K-shift\n", __func__);
 
-        // apply K-shift if needed
         if (hparams.rope_type != LLAMA_ROPE_TYPE_NONE) {
             ggml_backend_sched_reset(sched);
 
             auto * res = lctx->get_gf_res_reserve();
-
             res->reset();
-
             auto * gf = build_graph_shift(res, lctx);
             if (!ggml_backend_sched_alloc_graph(sched, gf)) {
                 LLAMA_LOG_ERROR("%s: failed to allocate compute graph for K-shift\n", __func__);
-                return updated;
+                return false;
             }
 
             res->set_inputs(nullptr);
-
-            if (lctx->graph_compute(gf, false) != GGML_STATUS_SUCCESS) {
-                LLAMA_LOG_ERROR("%s: failed to compute K-shift\n", __func__);
-                return updated;
+            struct saved_rows {
+                ggml_tensor * tensor;
+                size_t offset;
+                std::vector<uint8_t> data;
+            };
+            std::vector<saved_rows> undo;
+            if (residency_ctx) {
+                for (const auto & layer : layers) {
+                    if (!hparams.has_rope(layer.il)) {
+                        continue;
+                    }
+                    for (uint32_t s = 0; s < n_stream; ++s) {
+                        const auto & cells = v_cells[s];
+                        for (uint32_t row = cells.used_min(); row < cells.used_max_p1();) {
+                            if (cells.is_empty(row)) {
+                                ++row;
+                                continue;
+                            }
+                            const uint32_t first = row++;
+                            while (row < cells.used_max_p1() && !cells.is_empty(row)) {
+                                ++row;
+                            }
+                            auto & saved = undo.emplace_back(saved_rows{layer.k, s * layer.k->nb[2] + first * layer.k->nb[1],
+                                                                       std::vector<uint8_t>((row - first) * layer.k->nb[1])});
+                            ggml_backend_tensor_get(saved.tensor, saved.data.data(), saved.offset, saved.data.size());
+                        }
+                    }
+                }
             }
 
-            updated = true;
+            auto shift_status = GGML_STATUS_FAILED;
+            try {
+                shift_status = lctx->graph_compute(gf, false);
+            } catch (const std::exception & error) {
+                LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
+            }
+            if (shift_status != GGML_STATUS_SUCCESS) {
+                ggml_backend_sched_synchronize(sched);
+                for (const auto & saved : undo) {
+                    ggml_backend_tensor_set(saved.tensor, saved.data.data(), saved.offset, saved.data.size());
+                }
+                ggml_backend_sched_synchronize(sched);
+                LLAMA_LOG_ERROR("%s: failed to compute K-shift\n", __func__);
+                return false;
+            }
+
+            if (residency_ctx) {
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    mark_stream_written(s);
+                }
+            }
         }
 
-        for (uint32_t s = 0; s < n_stream; ++s) {
-            auto & cells = v_cells[s];
-
+        for (auto & cells : v_cells) {
             cells.reset_shift();
         }
     }
 
-    return updated;
+    return true;
 }
 
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
@@ -1311,6 +1372,211 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     return layers[ikv].k;
+}
+
+ggml_backend_dev_t llama_kv_cache::get_layer_owner(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return it == map_layer_ids.end() ? nullptr : layers[it->second].owner;
+}
+
+ggml_backend_dev_t llama_kv_cache::get_layer_home(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return it == map_layer_ids.end() ? nullptr : layers[it->second].home;
+}
+
+bool llama_kv_cache::supports_ubatch_rollback() const {
+    // Dense slots are vacant before apply_ubatch, so rollback needs no copy of live KV.
+    return !other && v_cells_impl.use_count() == 1 && swa_type == LLAMA_SWA_TYPE_NONE;
+}
+
+template<class F>
+static void kv_row_spans(const ggml_tensor * tensor, bool transposed, uint32_t stream,
+                         uint32_t first, uint32_t end, F && visit) {
+    GGML_ASSERT(stream < tensor->ne[2] && first <= end && end <= tensor->ne[1]);
+    const size_t base = stream * tensor->nb[2];
+    if (!transposed) {
+        visit(base + first * tensor->nb[1], (end - first) * tensor->nb[1]);
+        return;
+    }
+
+    GGML_ASSERT(ggml_blck_size(tensor->type) == 1);
+    const size_t step = tensor->nb[0];
+    const size_t column_stride = tensor->ne[1] * step;
+    for (int64_t column = 0; column < tensor->ne[0]; ++column) {
+        visit(base + column * column_stride + first * step, (end - first) * step);
+    }
+}
+
+bool llama_kv_cache::set_layer_owner(llama_context & ctx, int32_t il, ggml_backend_dev_t device, size_t & bytes_copied) {
+    bytes_copied = 0;
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end() || !device || hparams.no_alloc || !supports_ubatch_rollback()) {
+        return false;
+    }
+    auto & layer = layers[it->second];
+    if (layer.owner == device) {
+        return true;
+    }
+
+    const auto sched = ctx.get_sched();
+    ggml_backend_t backend = nullptr;
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        auto * candidate = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(candidate) == device) {
+            backend = candidate;
+            break;
+        }
+    }
+    if (!backend || !layer.owner || !layer.home ||
+        ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_META ||
+        ggml_backend_dev_type(layer.owner) == GGML_BACKEND_DEVICE_TYPE_META ||
+        (v_trans && layer.v && ggml_blck_size(layer.v->type) != 1)) {
+        return false;
+    }
+
+    ctx.synchronize();
+    apply_stream_copies(sc_info);
+    sc_info = {};
+    residency_ctx = &ctx;
+
+    const size_t n_rows = size_t(n_stream) * get_size();
+    if (layer.replicas.empty()) {
+        layer.replicas.push_back({ layer.home, layer, {}, {}, std::vector<bool>(n_rows, false) });
+    }
+
+    auto dst = std::find_if(layer.replicas.begin(), layer.replicas.end(),
+                            [&](const kv_replica & replica) { return replica.device == device; });
+    if (dst == layer.replicas.end()) {
+        kv_replica replica{};
+        replica.device = device;
+        replica.ctx.reset(ggml_init({2 * (1 + size_t(n_stream)) * ggml_tensor_overhead(), nullptr, true}));
+        if (!replica.ctx) {
+            return false;
+        }
+        auto clone = [&](ggml_tensor * src, std::vector<ggml_tensor *> & streams) -> ggml_tensor * {
+            if (!src) {
+                streams.resize(n_stream, nullptr);
+                return nullptr;
+            }
+            auto * root = ggml_dup_tensor(replica.ctx.get(), src);
+            ggml_set_name(root, src->name);
+            streams.reserve(n_stream);
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                streams.push_back(ggml_view_2d(replica.ctx.get(), root, root->ne[0], root->ne[1],
+                                              root->nb[1], s * root->nb[2]));
+            }
+            return root;
+        };
+        auto & storage = replica.storage;
+        storage.k = clone(layer.k, storage.k_stream);
+        storage.v = clone(layer.v, storage.v_stream);
+        const auto buft = ggml_backend_dev_buffer_type(device);
+        if (!ggml_backend_supports_buft(backend, buft)) {
+            return false;
+        }
+        for (auto * tensor : { storage.k, storage.v }) {
+            if (tensor && ggml_backend_buft_get_alloc_size(buft, tensor) > ggml_backend_buft_get_max_size(buft)) {
+                return false;
+            }
+        }
+        replica.buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(replica.ctx.get(), buft));
+        if (!replica.buffer) {
+            return false;
+        }
+        ggml_backend_buffer_clear(replica.buffer.get(), 0);
+        replica.stale.assign(n_rows, true);
+        layer.replicas.push_back(std::move(replica));
+        dst = std::prev(layer.replicas.end());
+    }
+
+    // Publish both roots only after copying all stale live rows to the destination.
+    kv_storage new_storage = dst->storage;
+    std::vector<uint8_t> staging;
+    constexpr size_t max_transfer = 1024 * 1024;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const auto & cells = v_cells[s];
+        const auto stale = dst->stale.begin() + size_t(s) * get_size();
+        auto needs_copy = [&](uint32_t row) { return !cells.is_empty(row) && stale[row]; };
+        for (uint32_t first = cells.used_min(); first < cells.used_max_p1();) {
+            if (!needs_copy(first)) {
+                ++first;
+                continue;
+            }
+            uint32_t end = first + 1;
+            while (end < cells.used_max_p1() && needs_copy(end)) {
+                ++end;
+            }
+            auto copy = [&](const ggml_tensor * src, ggml_tensor * target, bool transposed) {
+                GGML_ASSERT(ggml_are_same_shape(src, target) && src->type == target->type);
+                kv_row_spans(src, transposed, s, first, end, [&](size_t offset, size_t size) {
+                    GGML_ASSERT(offset <= ggml_nbytes(target) && size <= ggml_nbytes(target) - offset);
+                    staging.resize(std::min(size, max_transfer));
+                    for (size_t copied = 0; copied < size;) {
+                        const size_t chunk = std::min(size - copied, staging.size());
+                        ggml_backend_tensor_get(src, staging.data(), offset + copied, chunk);
+                        ggml_backend_tensor_set(target, staging.data(), offset + copied, chunk);
+                        copied += chunk;
+                    }
+                    bytes_copied += size;
+                });
+            };
+            copy(layer.k, new_storage.k, false);
+            if (layer.v) {
+                copy(layer.v, new_storage.v, v_trans);
+            }
+            std::fill(stale + first, stale + end, false);
+            first = end;
+        }
+    }
+
+    ggml_backend_synchronize(backend);
+    static_cast<kv_storage &>(layer) = std::move(new_storage);
+    layer.owner = device;
+    ++owner_generation;
+    return true;
+}
+
+void llama_kv_cache::mark_written(const slot_info & slots) {
+    if (!residency_ctx || slots.empty()) {
+        return;
+    }
+    for (auto & layer : layers) {
+        for (auto & replica : layer.replicas) {
+            const bool stale = replica.device != layer.owner;
+            for (size_t s = 0; s < slots.n_stream(); ++s) {
+                const size_t base = size_t(slots.strm[s]) * get_size();
+                for (const auto row : slots.idxs[s]) {
+                    replica.stale[base + row] = stale;
+                }
+            }
+        }
+    }
+}
+
+void llama_kv_cache::mark_stream_written(uint32_t stream) {
+    for (auto & layer : layers) {
+        for (auto & replica : layer.replicas) {
+            const auto first = replica.stale.begin() + size_t(stream) * get_size();
+            std::fill(first, first + get_size(), replica.device != layer.owner);
+        }
+    }
+}
+
+void llama_kv_cache::zero_rows(const slot_info & slots) {
+    for (const auto & layer : layers) {
+        for (size_t s = 0; s < slots.n_stream(); ++s) {
+            for (const auto row : slots.idxs[s]) {
+                kv_row_spans(layer.k, false, slots.strm[s], row, row + 1, [&](size_t offset, size_t size) {
+                    ggml_backend_tensor_memset(layer.k, 0, offset, size);
+                });
+                if (layer.v) {
+                    kv_row_spans(layer.v, v_trans, slots.strm[s], row, row + 1, [&](size_t offset, size_t size) {
+                        ggml_backend_tensor_memset(layer.v, 0, offset, size);
+                    });
+                }
+            }
+        }
+    }
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
@@ -2233,6 +2499,9 @@ const slot_info_vec_t *   sinfos_in) {
     // clear() resets all streams at once, so doing it per stream below would keep only the last one
     if (seq_id == -1) {
         clear(true);
+    } else if (residency_ctx) {
+        apply_stream_copies(sc_info);
+        sc_info = {};
     }
 
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -2269,6 +2538,7 @@ const slot_info_vec_t *   sinfos_in) {
             throw std::runtime_error("failed to restore kv cache");
         }
 
+        mark_written(sinfo);
         if (sinfos_out) {
             (*sinfos_out)[s] = sinfo;
         }
@@ -2792,15 +3062,42 @@ bool llama_kv_cache_context::apply() {
 
     // no ubatches -> this is a KV cache update
     if (ubatches.empty()) {
-        kv->update(lctx, do_shift, sc_info);
-
-        return true;
+        return kv->update(lctx, do_shift, sc_info);
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv = kv->get_n_kv(sinfos[i_cur]);
 
     return true;
+}
+
+bool llama_kv_cache_context::begin_ubatch() {
+    if (!kv->supports_ubatch_rollback()) {
+        return false;
+    }
+    ubatch_heads = kv->v_heads;
+    return true;
+}
+
+void llama_kv_cache_context::finish_ubatch(bool success, bool writes_possible) {
+    const auto & slots = sinfos[i_cur];
+    if (success) {
+        kv->mark_written(slots);
+    } else {
+        if (writes_possible) {
+            kv->zero_rows(slots);
+        }
+        for (size_t s = 0; s < slots.n_stream(); ++s) {
+            auto & cells = kv->v_cells[slots.strm[s]];
+            for (const auto row : slots.idxs[s]) {
+                if (!cells.is_empty(row)) {
+                    cells.rm(row);
+                }
+            }
+        }
+        kv->v_heads = std::move(ubatch_heads);
+    }
+    ubatch_heads.clear();
 }
 
 llama_memory_status llama_kv_cache_context::get_status() const {
