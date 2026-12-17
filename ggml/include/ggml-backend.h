@@ -358,6 +358,9 @@ extern "C" {
     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
 
+    // Opt in to 5/4 compute chunk growth. max_bytes caps spare capacity per chunk (0 = backend limit). Larger requirements use exact fit.
+    GGML_API void ggml_backend_sched_set_compute_buffer_growth(ggml_backend_sched_t sched, ggml_backend_t backend, bool enabled, size_t max_bytes);
+
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
 

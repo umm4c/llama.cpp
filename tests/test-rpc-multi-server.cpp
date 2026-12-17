@@ -5,8 +5,10 @@
 #include "ggml-rpc.h"
 #include "ggml.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
+#include <vector>
 
 static void test_dup(const char * endpoint, const char * action) {
     const bool ordinary = std::strcmp(action, "ordinary") == 0;
@@ -65,8 +67,83 @@ static void test_dup(const char * endpoint, const char * action) {
     ggml_backend_free(backend);
 }
 
+template<typename T>
+static void test_mask(ggml_backend_t backend, ggml_type type, T neg_inf, int cols, int rows, bool stress) {
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+    auto * tensor = type == GGML_TYPE_F16 ? ggml_new_tensor_4d(ctx.get(), type, cols, rows / 4, 2, 2)
+                                          : ggml_new_tensor_2d(ctx.get(), type, cols, rows);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    GGML_ASSERT(buffer);
+    std::vector<T> mask(cols * rows, neg_inf);
+    std::vector<T> result(mask.size());
+    const size_t size = ggml_nbytes(tensor);
+    auto check = [&](bool async, size_t offset = 0) {
+        if (async) {
+            ggml_backend_tensor_set_async(backend, tensor, mask.data() + offset, offset * sizeof(T), size - offset * sizeof(T));
+        } else {
+            ggml_backend_tensor_set(tensor, mask.data() + offset, offset * sizeof(T), size - offset * sizeof(T));
+        }
+        ggml_backend_tensor_get(tensor, result.data(), 0, size);
+        GGML_ASSERT(memcmp(mask.data(), result.data(), size) == 0);
+    };
+    for (int r = 0; r < rows; ++r) {
+        std::fill_n(mask.data() + r * cols, cols - rows + r + 1, T(0));
+    }
+    check(false);
+    if (stress) {
+        return;
+    }
+
+    // Bidirectional groups of 16, with padded keys and a fully masked final row.
+    std::fill(mask.begin(), mask.end(), neg_inf);
+    for (int r = 0; r < rows - 1; ++r) {
+        std::fill_n(mask.data() + r * cols, (r / 16 + 1) * 16, T(0));
+    }
+    check(true);
+    mask[4] = neg_inf;
+    check(false);
+    mask[4] = 0;
+    mask[cols] = neg_inf;
+    check(true);
+    mask[cols] = 0;
+    const T negative_zero = T(1u << (sizeof(T) * 8 - 1));
+    const T bias = sizeof(T) == 4 ? T(0xbf000000) : T(0xb800);
+    for (T bits : { bias, negative_zero, T(neg_inf | 1), T(1) }) {
+        mask[2] = bits;
+        check(true);
+    }
+    mask[2] = 0;
+    check(false, 1);
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    check(true);
+}
+
+static void test_transport(const char * endpoint, bool stress) {
+    ggml_backend_ptr backend(ggml_backend_rpc_init(endpoint, 0));
+    GGML_ASSERT(backend);
+    if (stress) {
+        test_mask<uint32_t>(backend.get(), GGML_TYPE_F32, 0xff800000, 25600, 766, true);
+        return;
+    }
+    ggml_context_ptr ctx(ggml_init({3 * ggml_tensor_overhead(), nullptr, true}));
+    auto buft = ggml_backend_get_default_buffer_type(backend.get());
+    for (auto type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
+        auto * tensor = ggml_new_tensor_2d(ctx.get(), type, 96, 16);
+        tensor->op = GGML_OP_MUL_MAT;
+        const size_t size = ggml_backend_buft_get_alloc_size(buft, tensor);
+        GGML_ASSERT(size == ggml_nbytes(tensor));
+        GGML_ASSERT(ggml_backend_buft_get_alloc_size(buft, tensor) == size);
+    }
+    test_mask<uint32_t>(backend.get(), GGML_TYPE_F32, 0xff800000, 256, 128, false);
+    test_mask<uint16_t>(backend.get(), GGML_TYPE_F16, 0xfc00, 256, 128, false);
+}
+
 int main(int argc, char ** argv) {
     ggml_backend_load_all();
+    if (argc == 3 && (strcmp(argv[1], "--transport") == 0 || strcmp(argv[1], "--stress") == 0)) {
+        test_transport(argv[2], strcmp(argv[1], "--stress") == 0);
+        return 0;
+    }
     if (argc == 4 && std::strcmp(argv[1], "--resident-dup") == 0) {
         test_dup(argv[2], argv[3]);
         return 0;

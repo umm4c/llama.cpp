@@ -73,6 +73,9 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// Opt in to 5/4 compute chunk growth. max_bytes caps spare capacity per chunk (0 = backend limit). Larger requirements use exact fit.
+GGML_API void ggml_gallocr_set_buffer_growth(ggml_gallocr_t galloc, int buffer_id, bool enabled, size_t max_bytes);
+
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
 // ggml_backend_alloc_ctx_tensors_from_buft_size returns the size of the buffer that would be allocated by ggml_backend_alloc_ctx_tensors_from_buft

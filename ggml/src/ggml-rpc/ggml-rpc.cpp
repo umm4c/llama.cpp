@@ -93,6 +93,8 @@ enum rpc_cmd {
     RPC_CMD_GET_TENSOR_BATCH, // 26
     RPC_CMD_GRAPH_CACHE_STORE, // 27
     RPC_CMD_GRAPH_CACHE_RUN, // 28
+    RPC_CMD_GET_ALLOC_POLICY, // 29
+    RPC_CMD_SET_MASK_PREFIX, // 30
     RPC_CMD_COUNT,
 };
 
@@ -140,6 +142,21 @@ struct rpc_msg_hello_rsp {
     uint8_t padding;
     uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
 };
+
+enum rpc_policy : uint32_t {
+    RPC_ALLOC_POLICY_EXACT_F32 = 1 << 0,
+    RPC_POLICY_MASK_PREFIX     = 1 << 1,
+};
+
+struct rpc_mask_prefix {
+    rpc_tensor tensor;
+    uint32_t cols;
+    uint32_t rows;
+};
+
+static constexpr size_t mask_max_bytes = 256 * 1024 * 1024;
+static constexpr uint32_t mask_min_cols = 64;
+static constexpr size_t mask_max_wire = sizeof(rpc_mask_prefix) + sizeof(uint32_t) * (mask_max_bytes / mask_min_cols / 2);
 
 struct rpc_msg_device_count_rsp {
     uint32_t device_count;
@@ -518,6 +535,21 @@ public:
     bool profile_end(uint64_t window, ggml_rpc_profile_record * records, uint32_t capacity, uint32_t * count);
     void profile_submission(uint32_t device, uint32_t n_nodes, bool reused);
 
+    uint32_t policy(uint32_t device) {
+        if (server_minor < 8) {
+            return 0;
+        }
+        std::lock_guard<std::mutex> lock(policy_mutex);
+        auto it = policies.find(device);
+        if (it != policies.end()) {
+            return it->second;
+        }
+        uint32_t flags;
+        send(RPC_CMD_GET_ALLOC_POLICY, std::make_shared<uint32_t>(device), sizeof(device), &flags, sizeof(flags));
+        policies.emplace(device, flags);
+        return flags;
+    }
+
     bool supports_resident_weights() const { return server_minor >= 4; }
     bool supports_timing() const { return server_minor >= 3; }
     bool supports_uncached_upload() const { return server_minor >= 2; }
@@ -553,6 +585,8 @@ private:
     const bool batch_readback = rpc_feature_enabled("GGML_RPC_BATCH_READBACK");
     const bool cache_graphs = rpc_feature_enabled("GGML_RPC_GRAPH_CACHE");
     uint8_t server_minor = 0;
+    std::mutex policy_mutex;
+    std::unordered_map<uint32_t, uint32_t> policies;
     struct cached_descriptor {
         size_t hash = 0;
         std::shared_ptr<std::vector<uint8_t>> message;
@@ -890,17 +924,78 @@ static rpc_cmd tensor_upload_command(const std::shared_ptr<rpc_dispatcher> & dis
     return RPC_CMD_SET_TENSOR;
 }
 
-static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-    ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+template<typename T>
+static bool scan_mask(const uint8_t * data, uint32_t cols, uint32_t rows, T neg_inf, uint32_t * counts) {
+    for (uint32_t r = 0; r < rows; ++r) {
+        uint32_t keep = 0;
+        for (uint32_t c = 0; c < cols; ++c, data += sizeof(T)) {
+            T bits;
+            memcpy(&bits, data, sizeof(bits));
+            if (bits == 0 && keep == c) {
+                ++keep;
+            } else if (bits != neg_inf) {
+                return false;
+            }
+        }
+        counts[r] = keep;
+    }
+    return true;
+}
+
+static bool try_mask_prefix(const std::shared_ptr<rpc_dispatcher> & dispatcher, const ggml_tensor * tensor,
+                            const void * data, size_t offset, size_t size, bool async) {
+    if (offset || size < 64 * 1024 || size > mask_max_bytes || tensor->ne[0] < mask_min_cols ||
+            (tensor->type != GGML_TYPE_F32 && tensor->type != GGML_TYPE_F16) ||
+            !ggml_is_contiguous(tensor) || size != ggml_nbytes(tensor) || !rpc_feature_enabled("GGML_RPC_COMPACT_MASK")) {
+        return false;
+    }
+    auto buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    if (!buffer || !ggml_backend_buffer_is_rpc(buffer) || ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            static_cast<ggml_backend_rpc_buffer_context *>(buffer->context)->weight_status != GGML_RPC_WEIGHT_UNAVAILABLE) {
+        return false;
+    }
+    auto * buft = static_cast<ggml_backend_rpc_buffer_type_context *>(buffer->buft->context);
+    if (!(dispatcher->policy(buft->device) & RPC_POLICY_MASK_PREFIX)) {
+        return false;
+    }
+
+    const uint32_t cols = tensor->ne[0];
+    const uint32_t rows = ggml_nrows(tensor);
+    const size_t words = sizeof(rpc_mask_prefix) / sizeof(uint32_t);
+    std::shared_ptr<uint32_t> request(new uint32_t[words + rows], std::default_delete<uint32_t[]>());
+    auto * counts = request.get() + words;
+    const auto * bytes = static_cast<const uint8_t *>(data);
+    const bool valid = tensor->type == GGML_TYPE_F32
+        ? scan_mask<uint32_t>(bytes, cols, rows, 0xff800000, counts)
+        : scan_mask<uint16_t>(bytes, cols, rows, 0xfc00, counts);
+    if (!valid) {
+        return false;
+    }
+    const rpc_mask_prefix header{serialize_tensor(tensor), cols, rows};
+    memcpy(request.get(), &header, sizeof(header));
+    const size_t wire_size = sizeof(header) + rows * sizeof(uint32_t);
+    if (async) {
+        dispatcher->send_async(RPC_CMD_SET_MASK_PREFIX, request, wire_size);
+    } else {
+        dispatcher->send(RPC_CMD_SET_MASK_PREFIX, request, wire_size);
+    }
+    return true;
+}
+
+static void rpc_upload(const std::shared_ptr<rpc_dispatcher> & dispatcher, ggml_tensor * tensor,
+                       const void * data, size_t offset, size_t size, bool async) {
+    if (try_mask_prefix(dispatcher, tensor, data, offset, size, async)) {
+        return;
+    }
     rpc_tensor rpc_tensor = serialize_tensor(tensor);
-    const rpc_cmd command = tensor_upload_command(ctx->dispatcher, tensor, size);
+    const rpc_cmd command = tensor_upload_command(dispatcher, tensor, size);
     if (command == RPC_CMD_SET_TENSOR && size > HASH_THRESHOLD) {
         auto request = std::make_shared<rpc_msg_set_tensor_hash_req>();
         request->tensor = rpc_tensor;
         request->offset = offset;
         request->hash = fnv_hash((const uint8_t*)data, size);
         rpc_msg_set_tensor_hash_rsp response;
-        ctx->dispatcher->send(RPC_CMD_SET_TENSOR_HASH, request, sizeof(*request), &response, sizeof(response));
+        dispatcher->send(RPC_CMD_SET_TENSOR_HASH, request, sizeof(*request), &response, sizeof(response));
         if (response.result) {
             // the server has the same data, no need to send it
             return;
@@ -913,7 +1008,16 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
     memcpy(input + sizeof(rpc_tensor), &offset, sizeof(offset));
     memcpy(input + sizeof(rpc_tensor) + sizeof(offset), data, size);
     std::shared_ptr<uint8_t> input_ptr(input, std::default_delete<uint8_t[]>());
-    ctx->dispatcher->send(command, input_ptr, input_size);
+    if (async) {
+        dispatcher->send_async(command, input_ptr, input_size);
+    } else {
+        dispatcher->send(command, input_ptr, input_size);
+    }
+}
+
+static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+    rpc_upload(ctx->dispatcher, tensor, data, offset, size, false);
 }
 
 static void ggml_backend_rpc_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -1034,6 +1138,12 @@ static size_t ggml_backend_rpc_buffer_type_get_alloc_size(ggml_backend_buffer_ty
     if (rpc_get) {
         ggml_backend_rpc_buffer_type_context * buft_ctx = (ggml_backend_rpc_buffer_type_context *)buft->context;
 
+        if (tensor->type == GGML_TYPE_F32 && tensor->op != GGML_OP_NONE &&
+                rpc_feature_enabled("GGML_RPC_LOCAL_ALLOC_SIZE") &&
+                (get_dispatcher(buft_ctx->endpoint)->policy(buft_ctx->device) & RPC_ALLOC_POLICY_EXACT_F32)) {
+            return ggml_nbytes(tensor);
+        }
+
         // Cache key for calls to read the alloc_size.
         // We deliberately exclude src tensor dimensions from the key because:
         // 1. For CPU backends, alloc_size = ggml_nbytes(output) regardless of src shapes
@@ -1120,29 +1230,7 @@ static void ggml_backend_rpc_free(ggml_backend_t backend) {
 
 static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_rpc_context * ctx = (ggml_backend_rpc_context *)backend->context;
-    rpc_tensor rpc_tensor = serialize_tensor(tensor);
-    const rpc_cmd command = tensor_upload_command(ctx->dispatcher, tensor, size);
-    if (command == RPC_CMD_SET_TENSOR && size > HASH_THRESHOLD) {
-        auto request = std::make_shared<rpc_msg_set_tensor_hash_req>();
-        request->tensor = rpc_tensor;
-        request->offset = offset;
-        request->hash = fnv_hash((const uint8_t*)data, size);
-        rpc_msg_set_tensor_hash_rsp response;
-        // TODO: make this async
-        ctx->dispatcher->send(RPC_CMD_SET_TENSOR_HASH, request, sizeof(*request), &response, sizeof(response));
-        if (response.result) {
-            // the server has the same data, no need to send it
-            return;
-        }
-    }
-    // input serialization format: | rpc_tensor | offset (8 bytes) | data (size bytes)
-    size_t input_size = sizeof(rpc_tensor) + sizeof(uint64_t) + size;
-    uint8_t * input = new uint8_t[input_size]();
-    memcpy(input, &rpc_tensor, sizeof(rpc_tensor));
-    memcpy(input + sizeof(rpc_tensor), &offset, sizeof(offset));
-    memcpy(input + sizeof(rpc_tensor) + sizeof(offset), data, size);
-    std::shared_ptr<uint8_t> input_ptr(input, std::default_delete<uint8_t[]>());
-    ctx->dispatcher->send_async(command, input_ptr, input_size);
+    rpc_upload(ctx->dispatcher, tensor, data, offset, size, true);
 }
 
 static constexpr size_t readback_max_items = 8;
@@ -1505,6 +1593,7 @@ ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, u
 ggml_backend_t ggml_backend_rpc_init(const char * endpoint, uint32_t device) {
     std::string dev_name = "RPC" + std::to_string(device) + "[" + std::string(endpoint) + "]";
     auto dispatcher = get_dispatcher(endpoint);
+    dispatcher->policy(device);
     ggml_backend_rpc_context * ctx = new ggml_backend_rpc_context {
         /* .dispatcher = */ dispatcher,
         /* .device     = */ device,
@@ -1584,6 +1673,7 @@ public:
     bool buffer_clear(const rpc_msg_buffer_clear_req & request);
     bool memset_tensor(const rpc_msg_memset_tensor_req & request);
     bool set_tensor(const std::vector<uint8_t> & input, bool cache);
+    bool set_mask_prefix(const std::vector<uint8_t> & input);
     bool set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response);
     bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
     bool copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response);
@@ -1606,6 +1696,8 @@ public:
     };
 
 private:
+    std::unique_ptr<uint8_t[]> mask_staging;
+    size_t mask_capacity = 0;
     ggml_backend_buffer_t find_buffer(uint64_t handle) const;
     bool uses_resident_storage(const ggml_tensor * tensor) const;
     void release_weights();
@@ -2073,6 +2165,77 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
     return result;
 }
 
+
+bool rpc_server::set_mask_prefix(const std::vector<uint8_t> & input) {
+    rpc_mask_prefix header;
+    if (input.size() < sizeof(header)) {
+        return false;
+    }
+    memcpy(&header, input.data(), sizeof(header));
+    const auto & t = header.tensor;
+    const uint32_t cols = header.cols;
+    const uint32_t rows = header.rows;
+    if ((t.type != GGML_TYPE_F32 && t.type != GGML_TYPE_F16) || cols < mask_min_cols || !rows ||
+            cols != t.ne[0] || !t.ne[1] || !t.ne[2] || !t.ne[3] || t.name[GGML_MAX_NAME - 1]) {
+        return false;
+    }
+    const size_t elem = t.type == GGML_TYPE_F32 ? 4 : 2;
+    if (rows > mask_max_bytes / elem / cols || input.size() != sizeof(header) + rows * sizeof(uint32_t)) {
+        return false;
+    }
+    const size_t size = elem * cols * rows;
+    size_t stride = elem;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if ((t.ne[i] > 1 && t.nb[i] != stride) || t.ne[i] > size / stride) {
+            return false;
+        }
+        stride *= t.ne[i];
+    }
+    auto buffer = find_buffer(t.buffer);
+    if (stride != size || !buffer) {
+        return false;
+    }
+    const auto base = reinterpret_cast<uint64_t>(ggml_backend_buffer_get_base(buffer));
+    const size_t capacity = ggml_backend_buffer_get_size(buffer);
+    if (size > capacity || t.data < base || t.data - base > capacity - size) {
+        return false;
+    }
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+    auto * tensor = deserialize_tensor(ctx.get(), &t);
+    if (!tensor || uses_resident_storage(tensor) || ggml_nbytes(tensor) != size || !ggml_is_contiguous(tensor)) {
+        return false;
+    }
+    auto count = [&](uint32_t r) {
+        uint32_t keep;
+        memcpy(&keep, input.data() + sizeof(header) + r * sizeof(keep), sizeof(keep));
+        return keep;
+    };
+    for (uint32_t r = 0; r < rows; ++r) {
+        if (count(r) > cols) {
+            return false;
+        }
+    }
+    if (mask_capacity < size) {
+        mask_staging.reset();
+        mask_staging.reset(new (std::nothrow) uint8_t[size]);
+        mask_capacity = mask_staging ? size : 0;
+        if (!mask_staging) {
+            return false;
+        }
+    }
+    for (uint32_t r = 0; r < rows; ++r) {
+        auto * row = mask_staging.get() + elem * cols * r;
+        const uint32_t keep = count(r);
+        memset(row, 0, elem * keep);
+        if (t.type == GGML_TYPE_F32) {
+            std::fill_n(reinterpret_cast<uint32_t *>(row) + keep, cols - keep, 0xff800000u);
+        } else {
+            std::fill_n(reinterpret_cast<uint16_t *>(row) + keep, cols - keep, 0xfc00u);
+        }
+    }
+    ggml_backend_tensor_set(tensor, mask_staging.get(), 0, size);
+    return true;
+}
 
 bool rpc_server::set_tensor(const std::vector<uint8_t> & input, bool cache) {
     // serialization format: | rpc_tensor | offset (8 bytes) | data (size bytes) |
@@ -2682,6 +2845,23 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 }
                 break;
             }
+            case RPC_CMD_GET_ALLOC_POLICY: {
+                uint32_t device;
+                if (!recv_msg(sock, &device, sizeof(device)) || device >= backends.size()) {
+                    return;
+                }
+                auto backend = backends[device];
+                auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+                uint32_t flags = RPC_POLICY_MASK_PREFIX;
+                if (ggml_backend_get_default_buffer_type(backend) == ggml_backend_cpu_buffer_type() ||
+                        (reg && strcmp(ggml_backend_reg_name(reg), "CANN") == 0)) {
+                    flags |= RPC_ALLOC_POLICY_EXACT_F32;
+                }
+                if (!send_msg(sock, &flags, sizeof(flags))) {
+                    return;
+                }
+                break;
+            }
             case RPC_CMD_GET_ALLOC_SIZE: {
                 rpc_msg_get_alloc_size_req request;
                 if (!recv_msg(sock, &request, sizeof(request))) {
@@ -2764,6 +2944,13 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     return;
                 }
                 if (!server.memset_tensor(request)) {
+                    return;
+                }
+                break;
+            }
+            case RPC_CMD_SET_MASK_PREFIX: {
+                std::vector<uint8_t> input;
+                if (!recv_msg(sock, input, mask_max_wire) || !server.set_mask_prefix(input)) {
                     return;
                 }
                 break;
