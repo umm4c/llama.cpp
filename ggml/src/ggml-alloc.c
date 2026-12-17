@@ -121,6 +121,7 @@ struct tallocr_chunk {
 struct ggml_dyn_tallocr {
     size_t alignment;
     size_t max_chunk_size;
+    size_t growth_limit;
     struct tallocr_chunk * chunks[GGML_VBUFFER_MAX_CHUNKS];
     int n_chunks;
 
@@ -369,6 +370,7 @@ static struct ggml_dyn_tallocr * ggml_dyn_tallocr_new(size_t alignment, size_t m
     *alloc = (struct ggml_dyn_tallocr) {
         /*.alignment      = */ alignment,
         /*.max_chunk_size = */ MIN(max_buffer_size, SIZE_MAX/2), // clamp to avoid overflows
+        /*.growth_limit   = */ 0,
         /*.chunks         = */ {NULL},
         /*.n_chunks       = */ 0,
 #ifdef GGML_ALLOCATOR_DEBUG
@@ -388,7 +390,7 @@ static void ggml_dyn_tallocr_free(struct ggml_dyn_tallocr * alloc) {
     free(alloc);
 }
 
-static size_t ggml_dyn_tallocr_max_size(struct ggml_dyn_tallocr * alloc, int chunk) {
+static size_t ggml_dyn_tallocr_max_size(const struct ggml_dyn_tallocr * alloc, int chunk) {
     return chunk < alloc->n_chunks ? alloc->chunks[chunk]->max_size : 0;
 }
 
@@ -421,20 +423,20 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     return size;
 }
 
-static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage) {
+static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, const size_t * targets) {
     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
     if (buf == NULL) {
         return NULL;
     }
 
     for (int n = 0; n < talloc->n_chunks; n++) {
-        size_t chunk_size = talloc->chunks[n]->max_size;
+        size_t chunk_size = targets ? targets[n] : talloc->chunks[n]->max_size;
         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
             return NULL;
         }
-        ggml_backend_buffer_set_usage(buf->chunks[n], usage);
+        ggml_backend_buffer_set_usage(buf->chunks[n], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
     }
     return buf;
 }
@@ -534,6 +536,14 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
 
 ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft) {
     return ggml_gallocr_new_n(&buft, 1);
+}
+
+void ggml_gallocr_set_buffer_growth(ggml_gallocr_t galloc, int buffer_id, bool enabled, size_t max_bytes) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[buffer_id];
+    const char * value = getenv("GGML_RPC_COMPUTE_GROWTH");
+    enabled = enabled && (!value || strcmp(value, "0") != 0);
+    alloc->growth_limit = enabled ? MIN(max_bytes ? max_bytes : SIZE_MAX, alloc->max_chunk_size) : 0;
 }
 
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
@@ -916,12 +926,22 @@ static bool ggml_gallocr_reserve_n_impl(
         // even if there are no tensors allocated in this buffer, we still need to allocate it to initialize views
         bool realloc = galloc->buffers[i] == NULL;
         size_t new_size = 0;
-        for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+        bool has_growth = false;
+        size_t targets[GGML_VBUFFER_MAX_CHUNKS];
+        const struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[i];
+        for (int c = 0; c < alloc->n_chunks; c++) {
             size_t cur_chunk_size = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
-            size_t new_chunk_size = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
+            size_t new_chunk_size = ggml_dyn_tallocr_max_size(alloc, c);
+            targets[c] = new_chunk_size;
             new_size += new_chunk_size;
             if (new_chunk_size > cur_chunk_size) {
                 realloc = true;
+                if (cur_chunk_size && new_chunk_size <= alloc->growth_limit) {
+                    const size_t grown = cur_chunk_size + cur_chunk_size / 4;
+                    const size_t aligned = GGML_PAD(grown, alloc->alignment);
+                    targets[c] = MIN(alloc->growth_limit, MAX(new_chunk_size, aligned));
+                    has_growth |= targets[c] > new_chunk_size;
+                }
             }
         }
         if (realloc) {
@@ -943,7 +963,11 @@ static bool ggml_gallocr_reserve_n_impl(
             ggml_vbuffer_free(galloc->buffers[i]);
             galloc->buffers[i] = NULL;
             if (!no_alloc) {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], alloc, targets);
+                if (!galloc->buffers[i] && has_growth) {
+                    // Spare capacity in an earlier chunk can prevent a later allocation.
+                    galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], alloc, NULL);
+                }
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;

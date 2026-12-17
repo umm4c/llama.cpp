@@ -5,6 +5,8 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <vector>
@@ -17,6 +19,8 @@ uint8_t * const alloc_base = (uint8_t *) 16;
 struct dummy_backend_context {
     size_t max_buffer_size = 64;
     size_t alignment       = 8;
+    size_t fail_above      = SIZE_MAX;
+    size_t failures        = 0;
 
     ggml_backend_buffer_i              buffer_interface;
     ggml_backend_device                device;
@@ -40,6 +44,10 @@ static const char * dummy_backend_buffer_type_get_name(ggml_backend_buffer_type_
 
 static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     dummy_backend_context * ctx    = (dummy_backend_context *) buft->context;
+    if (size > ctx->fail_above) {
+        ++ctx->failures;
+        return nullptr;
+    }
     ggml_backend_buffer_t & buffer = ctx->buffers.emplace_back();
     buffer                         = ggml_backend_buffer_init(buft, ctx->buffer_interface, ctx, size);
     return buffer;
@@ -657,7 +665,43 @@ static void run(const char * name, void (*f)()) {
     printf("PASSED\n");
 }
 
+static void test_compute_growth() {
+    const char * value = std::getenv("GGML_RPC_COMPUTE_GROWTH");
+    const bool disabled = value && std::strcmp(value, "0") == 0;
+    auto replay = [](bool enabled, size_t limit, size_t fail_above) {
+        auto backend = dummy_backend_init(4096);
+        backend.context->fail_above = fail_above;
+        ggml_backend_t device = &backend.context->backend;
+        ggml_backend_buffer_type_t buft = &backend.buffer_type;
+        ggml_backend_sched_ptr sched(ggml_backend_sched_new(&device, &buft, 1, 8, false, true));
+        if (enabled) {
+            ggml_backend_sched_set_compute_buffer_growth(sched.get(), device, true, limit);
+        }
+        size_t previous = 0;
+        int growths = 0;
+        for (int i = 0; i < 39; ++i) {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            const size_t bytes = 800 + (i / 6) * 48;
+            auto * x = make_input_with_size(ctx, bytes);
+            ggml_build_forward_expand(graph, ggml_scale(ctx, x, 2.0f));
+            GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+            const size_t current = ggml_backend_sched_get_buffer_size(sched.get(), device);
+            GGML_ASSERT(current >= bytes && (!limit || current <= limit || current == bytes));
+            growths += previous && current > previous;
+            previous = current;
+        }
+        return std::make_pair(growths, backend.context->failures);
+    };
+    GGML_ASSERT(replay(false, 0, SIZE_MAX).first == 6);
+    GGML_ASSERT(replay(true, 0, SIZE_MAX).first == (disabled ? 6 : 2));
+    GGML_ASSERT(replay(true, 1088, SIZE_MAX).first == (disabled ? 6 : 2));
+    GGML_ASSERT(replay(true, 960, SIZE_MAX).first == (disabled ? 6 : 4));
+    auto result = replay(true, 0, 1088);
+    GGML_ASSERT(result.first == (disabled ? 6 : 3) && result.second == (disabled ? 0 : 2));
+}
+
 int main() {
+    run("test_compute_growth", test_compute_growth);
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
     run("test_tensor_larger_than_max_size", test_tensor_larger_than_max_size);

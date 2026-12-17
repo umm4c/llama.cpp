@@ -2245,6 +2245,12 @@ ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched
     return sched->bufts[backend_index];
 }
 
+void ggml_backend_sched_set_compute_buffer_growth(ggml_backend_sched_t sched, ggml_backend_t backend, bool enabled, size_t max_bytes) {
+    GGML_ASSERT(sched);
+    int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    ggml_gallocr_set_buffer_growth(sched->galloc, backend_index, enabled, max_bytes);
+}
+
 size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend) {
     GGML_ASSERT(sched);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);
