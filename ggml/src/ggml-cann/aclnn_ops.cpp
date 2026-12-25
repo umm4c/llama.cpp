@@ -2427,21 +2427,22 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
     }
 #endif
 
-    // The shape of the weight is NCHW.
-    // Matrix multiplication uses HW dims.
-    // HC is regarded as batch.
-    // weight need transpose.
-    float weight_elem_size;
-    if (type == GGML_TYPE_Q4_0) {
-        weight_elem_size = float(sizeof(uint8_t)) / 2;
-    } else if (type == GGML_TYPE_Q8_0) {
-        weight_elem_size = float(sizeof(uint8_t));
-    } else {
-        GGML_ABORT("Only support Q4_0 and Q8_0 MUL_MAT");
-    }
-    float  weight_nb[]   = { src0->ne[0] * weight_elem_size, weight_elem_size };
-    size_t weight_stride = src0->ne[1] * src0->ne[0] * weight_elem_size;
-    size_t weight_size   = weight_stride * src0->ne[2] * src0->ne[3];
+    GGML_ASSERT(type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0);
+    const int64_t k = src0->ne[0];
+    const size_t weight_row_bytes = k / (type == GGML_TYPE_Q4_0 ? 2 : 1);
+    const size_t weight_stride = weight_row_bytes * src0->ne[1];
+    const size_t weight_size   = weight_stride * src0->ne[2] * src0->ne[3];
+
+    // ACL views the transposed weights as [K, rows]. Strides and offsets count elements even for INT4.
+    auto create_weight_tensor = [&](int64_t batch, int64_t first_row, int64_t rows) {
+        const int64_t ne[]      = { k, rows };
+        const int64_t strides[] = { 1, k };
+        const int64_t offset    = first_row * k;
+        const int64_t storage   = offset + rows * k;
+        auto * data = static_cast<char *>(src0->data) + batch * weight_stride;
+        return acl_tensor_ptr(aclCreateTensor(ne, 2, ggml_cann_type_mapping(type), strides, offset, ACL_FORMAT_ND,
+                                              &storage, 1, data));
+    };
 
     // scale stored at the end of weight. Also need transpose.
     size_t scale_elem_size = sizeof(uint16_t);
@@ -2492,7 +2493,6 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
     ggml_cann_pool_alloc split_allocator(ctx.pool());
     void * split_buffer = copy_output ? split_allocator.alloc(max_elem_size * output_elem_size * dst->ne[1]) : nullptr;
 
-    ggml_cann_pool_alloc workspace_allocator(ctx.pool());
     for (int64_t n1 = 0; n1 < src1->ne[3]; n1++) {
         for (int64_t c1 = 0; c1 < src1->ne[2]; c1++) {
             int64_t n0 = n1 / (src1->ne[3] / src0->ne[3]);
@@ -2505,17 +2505,13 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
                 (char *) input_buffer + batch1 * input_stride, ACL_FLOAT16, input_elem_size, input_ne, input_nb, 2);
 
             // first split
-            int64_t weight_ne_offset = 0;
-            int64_t weight_ne[2]     = { max_elem_size > src0->ne[1] ? src0->ne[1] : max_elem_size, src0->ne[0] };
-            int64_t scale_ne_offset  = 0;
-            int64_t scale_ne[2]      = { weight_ne[0], weight_ne[1] / QK8_0 };
-            size_t  output_offset    = 0;
-            int64_t output_ne[2]     = { weight_ne[0], dst->ne[1] };
+            int64_t scale_ne_offset = 0;
+            int64_t scale_ne[2]     = { std::min(max_elem_size, src0->ne[1]), k / QK8_0 };
+            size_t  output_offset   = 0;
+            int64_t output_ne[2]    = { scale_ne[0], dst->ne[1] };
             auto * batch_output = static_cast<char *>(output_buffer) + batch1 * output_stride;
 
-            acl_tensor_ptr acl_weight_tensor =
-                ggml_cann_create_tensor((char *) src0->data + batch0 * weight_stride, ggml_cann_type_mapping(type),
-                                        weight_elem_size, weight_ne, weight_nb, 2, ACL_FORMAT_ND, weight_ne_offset);
+            acl_tensor_ptr acl_weight_tensor = create_weight_tensor(batch0, 0, output_ne[0]);
             acl_tensor_ptr acl_scale_tensor =
                 ggml_cann_create_tensor(scale_offset + batch0 * scale_stride, ACL_FLOAT16, scale_elem_size, scale_ne,
                                         scale_nb, 2, ACL_FORMAT_ND, scale_ne_offset);
@@ -2548,16 +2544,13 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
 
             // other splits
             for (int64_t split = 1; split < split_size; split++) {
-                weight_ne_offset += weight_elem_size * weight_ne[0] * weight_ne[1];
-                weight_ne[0] = std::min(max_elem_size, src0->ne[1] - max_elem_size * split);
-                scale_ne_offset += scale_elem_size * scale_ne[0] * scale_ne[1];
-                scale_ne[0] = weight_ne[0];
-                output_offset += output_elem_size * output_ne[0];
-                output_ne[0] = weight_ne[0];
+                const int64_t first_row = max_elem_size * split;
+                scale_ne_offset = first_row * scale_nb[0];
+                scale_ne[0] = std::min(max_elem_size, src0->ne[1] - first_row);
+                output_offset = first_row * output_elem_size;
+                output_ne[0] = scale_ne[0];
 
-                acl_weight_tensor =
-                    ggml_cann_create_tensor((char *) src0->data + batch0 * weight_stride, ggml_cann_type_mapping(type),
-                                            weight_elem_size, weight_ne, weight_nb, 2, ACL_FORMAT_ND, weight_ne_offset);
+                acl_weight_tensor = create_weight_tensor(batch0, first_row, output_ne[0]);
                 acl_scale_tensor =
                     ggml_cann_create_tensor(scale_offset + batch0 * scale_stride, ACL_FLOAT16, scale_elem_size,
                                             scale_ne, scale_nb, 2, ACL_FORMAT_ND, scale_ne_offset);
