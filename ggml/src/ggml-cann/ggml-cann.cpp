@@ -3202,15 +3202,14 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
                     case GGML_TYPE_F16:
                     case GGML_TYPE_F32:
                         return true;
-                    case GGML_TYPE_Q8_0:
-                        return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
                     case GGML_TYPE_Q4_0:
 #ifdef ASCEND_310P
                         // Grouped Q4 is not supported on 310P.
                         return false;
 #endif
-                        // only support contiguous for quantized types.
-                        return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+                    case GGML_TYPE_Q8_0:
+                        return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
+                               (op->type != GGML_TYPE_F16 || ggml_is_contiguous(op));
                     default:
                         return false;
                 }
